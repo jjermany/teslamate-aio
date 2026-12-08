@@ -83,7 +83,7 @@ jobs:
           echo "PG_PREVIOUS_TAG=$((target - 1))-trixie" >> "$GITHUB_ENV"
 
       - name: Build for testing
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           load: true
@@ -123,7 +123,7 @@ jobs:
       # Same image built on the previous Postgres major version, to test the
       # automatic upgrade of an existing database.
       - name: Build previous-PostgreSQL image for the upgrade test
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           load: true
@@ -194,7 +194,7 @@ jobs:
 
       - name: Push
         if: github.event_name != 'pull_request'
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           push: true
