@@ -19,10 +19,15 @@ FROM postgres:${POSTGRES_TAG}
 
 # TeslaMate runtime libraries (same set as upstream's runtime image) plus
 # supervisord. dash runs TeslaMate's own entrypoint script.
-RUN apt-get update \
+# The previous Postgres major version's server is installed too, so that the
+# entrypoint can pg_upgrade a database folder created by the previous image.
+RUN PG_PREVIOUS=$((PG_MAJOR - 1)) \
+    && apt-get update \
     && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends \
         ca-certificates dash libodbc2 libsctp1 libssl3t64 libstdc++6 supervisor tzdata \
+        "postgresql-$PG_PREVIOUS" \
+    && test -x "/usr/lib/postgresql/$PG_PREVIOUS/bin/pg_ctl" \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 --system teslamate \

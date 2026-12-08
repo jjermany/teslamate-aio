@@ -6,9 +6,9 @@ on:
     paths-ignore: ["README.md", "unraid/**"]
   pull_request:
   # Weekly rebuild from scratch: new TeslaMate and dashboards (latest tags),
-  # the Grafana release upstream ships, Postgres minor releases and Debian
-  # security updates. A new Postgres major version opens an issue instead,
-  # because existing data must be migrated by hand.
+  # the Grafana release upstream ships, the PostgreSQL version upstream's
+  # install guide uses (the container upgrades existing data on its first
+  # start), Postgres minor releases and Debian security updates.
   schedule:
     - cron: "0 6 * * 1"
   workflow_dispatch:
@@ -20,7 +20,6 @@ on:
 permissions:
   contents: read
   packages: write
-  issues: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -47,6 +46,42 @@ jobs:
           echo "Grafana version: $v"
           echo "GRAFANA_VERSION=$v" >> "$GITHUB_ENV"
 
+      # Follow the Postgres major version in upstream's install guide. The
+      # image can upgrade data from the previous major version only, so it
+      # moves up one major version per build and never down.
+      - name: Choose PostgreSQL version
+        run: |
+          default=$(sed -nE 's/^ARG POSTGRES_TAG=([0-9]+).*/\1/p' Dockerfile)
+          published=$(skopeo inspect "docker://$IMAGE:latest" 2>/dev/null \
+            | jq -r '.Env[]? | select(startswith("PG_MAJOR=")) | ltrimstr("PG_MAJOR=")' || true)
+          upstream=$(curl -fsSL https://raw.githubusercontent.com/teslamate-org/teslamate/main/website/docs/installation/docker.md \
+            | sed -nE 's/.*image: *postgres:([0-9]+).*/\1/p' | head -n 1 || true)
+          echo "Dockerfile default=$default published=${published:-none} upstream=${upstream:-unknown}"
+          # Falling back to the Dockerfile default could step a published
+          # image down a major version, so a build that publishes must know
+          # what is published now.
+          if [ -z "$published" ] && [ "$GITHUB_EVENT_NAME" != pull_request ]; then
+            echo "::error::Could not read the Postgres version of $IMAGE:latest; not building, to avoid a downgrade"
+            exit 1
+          fi
+          current=${published:-$default}
+          target=$current
+          if [ -z "$upstream" ]; then
+            echo "::warning::Could not read upstream's Postgres version; staying on $current"
+          elif [ "$upstream" -lt "$current" ]; then
+            echo "::warning::Upstream uses Postgres $upstream, older than the published $current; not downgrading"
+          elif [ "$upstream" -gt "$current" ]; then
+            target=$((current + 1))
+            echo "::notice::Moving to Postgres $target (upstream: $upstream); existing data is upgraded on first start"
+          fi
+          if ! skopeo inspect --raw "docker://docker.io/library/postgres:$target-trixie" >/dev/null 2>&1; then
+            echo "::warning::postgres:$target-trixie does not exist; staying on $current"
+            target=$current
+          fi
+          echo "PG_MAJOR=$target" >> "$GITHUB_ENV"
+          echo "POSTGRES_TAG=$target-trixie" >> "$GITHUB_ENV"
+          echo "PG_PREVIOUS_TAG=$((target - 1))-trixie" >> "$GITHUB_ENV"
+
       - name: Build for testing
         uses: docker/build-push-action@v6
         with:
@@ -60,10 +95,11 @@ jobs:
           build-args: |
             TESLAMATE_TAG=${{ env.TESLAMATE_TAG }}
             GRAFANA_VERSION=${{ env.GRAFANA_VERSION }}
+            POSTGRES_TAG=${{ env.POSTGRES_TAG }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Smoke test (Postgres, TeslaMate and Grafana all come up)
+      - name: Smoke test (fresh install)
         run: |
           docker run -d --name aio -e ENCRYPTION_KEY=ci-test-key-0123456789 \
             -p 4000:4000 -p 3000:3000 teslamate-aio:ci
@@ -82,6 +118,53 @@ jobs:
           curl -sf -b jar "http://localhost:3000/api/datasources/uid/$uid/health" | tee /dev/stderr | jq -e '.status == "OK"'
           n=$(curl -sf -b jar 'http://localhost:3000/api/search?type=dash-db&limit=500' | jq length)
           echo "dashboards: $n"; [ "$n" -gt 10 ]
+          docker rm -f aio
+
+      # Same image built on the previous Postgres major version, to test the
+      # automatic upgrade of an existing database.
+      - name: Build previous-PostgreSQL image for the upgrade test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          pull: true
+          tags: teslamate-aio:prev
+          build-args: |
+            TESLAMATE_TAG=${{ env.TESLAMATE_TAG }}
+            GRAFANA_VERSION=${{ env.GRAFANA_VERSION }}
+            POSTGRES_TAG=${{ env.PG_PREVIOUS_TAG }}
+          cache-from: type=gha
+
+      - name: Upgrade test (previous PostgreSQL data, after a crash)
+        run: |
+          q() { docker exec "$1" psql -h /var/run/postgresql -U postgres -d teslamate -qtA -c "$2"; }
+          up() {
+            for i in $(seq 1 60); do
+              docker exec "$1" bash -c 'exec 3<>/dev/tcp/127.0.0.1/4000 && exec 4<>/dev/tcp/127.0.0.1/3000' 2>/dev/null && return 0
+              sleep 5
+            done
+            docker logs "$1"; return 1
+          }
+          docker volume create pgdata
+          docker run -d --name old -e ENCRYPTION_KEY=ci-test-key-0123456789 -v pgdata:/var/lib/postgresql teslamate-aio:prev
+          up old
+          q old "INSERT INTO geofences(name, latitude, longitude, radius, inserted_at, updated_at) VALUES ('UPGRADE-MARKER', 1, 2, 30, now(), now())"
+          before=$(q old "SELECT count(*) FROM schema_migrations")
+          echo "old: $(q old 'SHOW server_version'), migrations=$before"
+          docker kill old
+
+          docker run -d --name new -e ENCRYPTION_KEY=ci-test-key-0123456789 -v pgdata:/var/lib/postgresql teslamate-aio:ci
+          up new
+          docker logs new 2>&1 | grep '^\[aio\]'
+          echo "new: $(q new 'SHOW server_version')"
+          [ "$(q new 'SHOW server_version_num' | cut -c1-2)" = "$PG_MAJOR" ]
+          [ "$(q new "SELECT name FROM geofences WHERE name = 'UPGRADE-MARKER'")" = UPGRADE-MARKER ]
+          [ "$(q new 'SELECT count(*) FROM schema_migrations')" -ge "$before" ]
+          docker logs new 2>&1 | grep -q "Upgrade to PostgreSQL $PG_MAJOR complete"
+          # Only the new version's folder is left.
+          left=$(docker exec new ls /var/lib/postgresql)
+          echo "database folder: $left"
+          [ "$left" = "$PG_MAJOR" ]
 
       - name: Read upstream TeslaMate version
         id: ver
@@ -121,33 +204,5 @@ jobs:
           build-args: |
             TESLAMATE_TAG=${{ env.TESLAMATE_TAG }}
             GRAFANA_VERSION=${{ env.GRAFANA_VERSION }}
+            POSTGRES_TAG=${{ env.POSTGRES_TAG }}
           cache-from: type=gha
-
-  postgres-major:
-    # Upstream's install guide names the Postgres image to use. When its major
-    # version moves past ours, open an issue (once) instead of switching: the
-    # entrypoint refuses to start on data from another major version.
-    if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Compare with upstream
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          ours=$(sed -nE 's/^ARG POSTGRES_TAG=([0-9]+).*/\1/p' Dockerfile)
-          theirs=$(curl -fsSL https://raw.githubusercontent.com/teslamate-org/teslamate/main/website/docs/installation/docker.md \
-            | sed -nE 's/.*image: *postgres:([0-9]+).*/\1/p' | head -n 1)
-          echo "ours=$ours upstream=$theirs"
-          if [ -z "$ours" ] || [ -z "$theirs" ]; then
-            echo "::warning::Could not read the Postgres major version (ours='$ours', upstream='$theirs')"
-            exit 0
-          fi
-          [ "$theirs" -gt "$ours" ] || exit 0
-          title="Upstream TeslaMate now recommends PostgreSQL $theirs (image uses $ours)"
-          echo "::warning::$title"
-          if [ "$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number --jq length)" = 0 ]; then
-            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "Upstream's install guide moved to postgres:$theirs. Existing data cannot be read by a new major version, so this was not switched automatically.
-
-          To move: back up the database (pg_dump) from the running container, change POSTGRES_TAG in the Dockerfile to $theirs-trixie, let the image rebuild, start the new container on an empty database folder, then restore the backup. See TeslaMate's backup and restore docs."
-          fi

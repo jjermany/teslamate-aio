@@ -18,14 +18,36 @@ The Monday build starts from scratch (no build cache) and picks up:
 
 - the newest TeslaMate release and its dashboards (`latest` tags);
 - the Grafana release that upstream's Grafana image ships;
-- PostgreSQL minor releases within the current major version;
+- the PostgreSQL version upstream's install guide uses, including new major
+  versions (see below), plus minor releases;
 - Debian security updates (`apt-get upgrade`).
 
-A new PostgreSQL *major* version is not switched automatically, because the
-new version cannot read the existing data. When upstream's install guide moves
-to one, the workflow opens a GitHub issue with the migration steps. Dependabot
-opens pull requests when the GitHub Actions used by the workflow have new
-versions.
+Dependabot opens pull requests when the GitHub Actions used by the workflow
+have new versions.
+
+### PostgreSQL major upgrades
+
+When upstream moves to a new PostgreSQL major version, the next weekly image
+moves with it (one major version per build, never down), and the container
+upgrades your database on its first start:
+
+1. it checks the old database and makes a converted copy with `pg_upgrade`
+   in a new folder next to it (for example `20/docker` beside `19/docker`);
+2. it starts the copy and checks it: same databases, extensions updated,
+   planner statistics refreshed;
+3. only then does the copy take over, and the old version's folder is deleted.
+
+Every build tests this: it fills a database on the previous major version,
+crashes that container, and checks that the new image upgrades it with the
+data intact.
+
+The upgrade needs free space for a second copy of the database while it runs
+and adds a minute or so to that first start (watch the container log). If it
+fails, the old folder is left exactly as it was, `pg_upgrade`'s logs are kept
+in a `pg_upgrade_logs_<date>` folder in the database folder, and the container
+stops with the reason; the previous image still works on that data. The image
+upgrades from the previous major version only, so update at least once per
+PostgreSQL major release (roughly yearly).
 
 Tags: `latest`, the TeslaMate version (for example `4.5.0`), and `sha-<commit>`.
 
@@ -38,7 +60,8 @@ To update on Unraid: Docker tab, "Check for Updates", then apply the update.
 Build arguments (all optional): `TESLAMATE_TAG` (default `latest`),
 `GRAFANA_VERSION` (default `13.3.1`; the workflow reads it from the released
 `teslamate/grafana` image, so set it to match that when building by hand),
-`POSTGRES_TAG` (default `19-trixie`, match upstream's install docs).
+`POSTGRES_TAG` (default `19-trixie`; the workflow follows upstream's install
+guide).
 
 ## Install the container
 
@@ -59,5 +82,5 @@ Build arguments (all optional): `TESLAMATE_TAG` (default `latest`),
 ## Notes
 
 - Back up the two appdata folders and your `ENCRYPTION_KEY`.
-- The Postgres major version is fixed by the image. If you rebuild with a different
-  `POSTGRES_TAG`, the container stops with a message instead of touching the data.
+- Database data newer than the image's PostgreSQL, or more than one major
+  version older, is never touched: the container stops with a message.
