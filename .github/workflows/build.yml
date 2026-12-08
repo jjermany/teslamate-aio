@@ -36,7 +36,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
 
       # Use the same Grafana release as the published teslamate/grafana image,
       # so a weekly rebuild follows upstream when it moves to a new Grafana.
