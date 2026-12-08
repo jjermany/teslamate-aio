@@ -1,5 +1,6 @@
 # TeslaMate all-in-one: PostgreSQL + TeslaMate + Grafana (with the TeslaMate
-# dashboards) in a single container, managed by supervisord.
+# dashboards) + TeslaMateApi + a private Mosquitto broker in a single
+# container, managed by supervisord.
 #
 # Everything is copied out of the official images, so updating means
 # rebuilding with newer tags. Written to also work with the classic Docker
@@ -8,24 +9,27 @@
 ARG TESLAMATE_TAG=latest
 ARG GRAFANA_VERSION=13.3.1
 ARG POSTGRES_TAG=19-trixie
+ARG TESLAMATE_API_TAG=latest
 
 FROM teslamate/teslamate:${TESLAMATE_TAG} AS teslamate
 FROM teslamate/grafana:${TESLAMATE_TAG} AS tm-grafana
 # Ubuntu variant on purpose: the default Grafana image is Alpine (musl) and its
 # binary would not run on this Debian (glibc) base.
 FROM grafana/grafana:${GRAFANA_VERSION}-ubuntu AS grafana
+# TeslaMateApi is a static Go binary, so it runs unchanged on this base.
+FROM tobiasehlert/teslamateapi:${TESLAMATE_API_TAG} AS teslamateapi
 
 FROM postgres:${POSTGRES_TAG}
 
 # TeslaMate runtime libraries (same set as upstream's runtime image) plus
-# supervisord. dash runs TeslaMate's own entrypoint script.
+# supervisord and Mosquitto. dash runs TeslaMate's own entrypoint script.
 # The previous Postgres major version's server is installed too, so that the
 # entrypoint can pg_upgrade a database folder created by the previous image.
 RUN PG_PREVIOUS=$((PG_MAJOR - 1)) \
     && apt-get update \
     && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends \
-        ca-certificates dash libodbc2 libsctp1 libssl3t64 libstdc++6 supervisor tzdata \
+        ca-certificates dash libodbc2 libsctp1 libssl3t64 libstdc++6 mosquitto supervisor tzdata \
         "postgresql-$PG_PREVIOUS" \
     && test -x "/usr/lib/postgresql/$PG_PREVIOUS/bin/pg_ctl" \
     && apt-get clean \
@@ -61,13 +65,18 @@ RUN LOGO_PATH=$(find /usr/share/grafana/public/build/static/img/ -type f -name '
     && chown -R grafana:grafana /var/lib/grafana /var/log/grafana \
     && chmod -R a+rX /usr/share/grafana /etc/grafana /dashboards /dashboards_internal /dashboards_reports
 
+# --- TeslaMateApi (REST API for Home Assistant and others)
+COPY --from=teslamateapi /opt/app/app /opt/teslamateapi/teslamateapi
+RUN chmod 555 /opt/teslamateapi/teslamateapi
+
 COPY rootfs/supervisord.conf /etc/supervisord.conf
+COPY rootfs/mosquitto.conf /etc/mosquitto/aio.conf
 COPY rootfs/entrypoint.sh /usr/local/bin/aio-entrypoint.sh
 RUN chmod 755 /usr/local/bin/aio-entrypoint.sh
 
 ENV LANG=C.UTF-8 \
     SRTM_CACHE=/opt/app/.srtm_cache \
-    DISABLE_MQTT=true \
+    DISABLE_MQTT=false     MQTT_HOST=127.0.0.1     TESLAMATE_HOST=127.0.0.1     TESLAMATE_PORT=4000     GIN_MODE=release \
     DATABASE_HOST=127.0.0.1 \
     DATABASE_PORT=5432 \
     DATABASE_SSL_MODE=disable \
@@ -106,10 +115,10 @@ ENV LANG=C.UTF-8 \
 # PGDATA comes from the postgres image (/var/lib/postgresql/<major>/docker),
 # so mount the host folder at /var/lib/postgresql, as upstream's compose does.
 VOLUME ["/var/lib/postgresql", "/var/lib/grafana"]
-EXPOSE 4000 3000
+EXPOSE 4000 3000 8080
 
 HEALTHCHECK --interval=60s --timeout=5s --start-period=120s --retries=3 \
-    CMD bash -c 'pg_isready -q -h 127.0.0.1 && exec 3<>/dev/tcp/127.0.0.1/4000 && exec 4<>/dev/tcp/127.0.0.1/3000'
+    CMD bash -c 'pg_isready -q -h 127.0.0.1 && exec 3<>/dev/tcp/127.0.0.1/4000 && exec 4<>/dev/tcp/127.0.0.1/3000 && exec 5<>/dev/tcp/127.0.0.1/8080'
 
 STOPSIGNAL SIGTERM
 ENTRYPOINT ["/usr/local/bin/aio-entrypoint.sh"]

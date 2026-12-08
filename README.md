@@ -1,7 +1,8 @@
 # TeslaMate all-in-one for Unraid
 
-One container that runs PostgreSQL, TeslaMate and Grafana (with the TeslaMate
-dashboards). It copies the official upstream builds into a single image and
+One container that runs PostgreSQL, TeslaMate, Grafana (with the TeslaMate
+dashboards) and [TeslaMateApi](https://github.com/tobiasehlert/teslamateapi)
+(a REST API, for example for Home Assistant). It copies the official upstream builds into a single image and
 runs them under supervisord, so nothing in TeslaMate itself is modified.
 
 ## Image
@@ -11,12 +12,14 @@ GitHub Actions builds the image and publishes it as
 It runs on every push to `main`, every Monday (to pick up new upstream
 releases), and on demand from the Actions tab ("Run workflow", where you can
 also pick a TeslaMate tag). Each build is smoke-tested before it is pushed:
-the container must start, TeslaMate and Grafana must answer, and Grafana's
-TeslaMate datasource must reach the database.
+the container must start, TeslaMate, Grafana and TeslaMateApi must answer,
+Grafana's TeslaMate datasource must reach the database, and TeslaMate must
+connect to MQTT.
 
 The Monday build starts from scratch (no build cache) and picks up:
 
 - the newest TeslaMate release and its dashboards (`latest` tags);
+- the newest TeslaMateApi release (`latest` tag);
 - the Grafana release that upstream's Grafana image ships;
 - the PostgreSQL version upstream's install guide uses, including new major
   versions (see below), plus minor releases;
@@ -69,7 +72,7 @@ guide).
    (for example `wget -P /boot/config/plugins/dockerMan/templates-user/ https://raw.githubusercontent.com/jjermany/teslamate-aio/main/unraid/teslamate-aio.xml`).
 2. Docker tab, Add Container, choose **TeslaMate-AIO** from the template list.
 3. Set `ENCRYPTION_KEY` to a long random string and save a copy of it somewhere.
-4. Change the host ports if 4000 or 3000 are already used by another container.
+4. Change the host ports if 4000, 3000 or 8080 are already used by another container.
 5. Apply.
 
 ## First use
@@ -78,6 +81,40 @@ guide).
 2. Open `http://<server-ip>:3000` (admin / admin), set a new password.
 3. In TeslaMate, Settings, URLs: set the Web App and Dashboards URLs.
 4. The battery degradation views are the "Battery Health" and "Projected Range" dashboards.
+
+## TeslaMate API (Home Assistant)
+
+TeslaMateApi answers on port 8080 (or the host port you chose in the
+template), for example `http://<server-ip>:8080/api/v1/cars`. Inside the
+container TeslaMate publishes to a private MQTT broker that only the API uses;
+it is not reachable from outside.
+
+- **Read endpoints need no token.** Anyone who can reach the port can read the
+  car's status, location and history, so keep it on your home network. If you
+  expose it (for example through a Cloudflare tunnel), put an access check
+  such as Cloudflare Access in front of it.
+- **Commands are off.** To use them, set `API_TOKEN` (32+ characters) and
+  `ENABLE_COMMANDS=true`, then add a variable for each command group you want,
+  for example `COMMANDS_CLIMATE=true`, `COMMANDS_CHARGING=true`,
+  `COMMANDS_WAKE=true` (full list in the
+  [TeslaMateApi README](https://github.com/tobiasehlert/teslamateapi#environment-variables)).
+  Send the token as `Authorization: Bearer <token>`.
+- `/api/v1/globalsettings` returns an error until TeslaMate's Settings → URLs
+  are filled in (an upstream quirk).
+
+In Home Assistant, the REST integration can poll for example
+`/api/v1/cars/1/status`:
+
+```yaml
+rest:
+  - resource: http://<server-ip>:8080/api/v1/cars/1/status
+    scan_interval: 60
+    sensor:
+      - name: Tesla battery level
+        value_template: "{{ value_json.data.status.battery_details.battery_level }}"
+        unit_of_measurement: "%"
+        device_class: battery
+```
 
 ## Notes
 

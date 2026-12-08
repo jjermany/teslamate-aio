@@ -9,7 +9,7 @@
   <Privileged>false</Privileged>
   <Support>https://github.com/jjermany/teslamate-aio/issues</Support>
   <Project>https://github.com/teslamate-org/teslamate</Project>
-  <Overview>TeslaMate with PostgreSQL and Grafana (TeslaMate dashboards included) in one container. Image built by GitHub Actions from the official upstream images. See https://github.com/jjermany/teslamate-aio</Overview>
+  <Overview>TeslaMate with PostgreSQL, Grafana (TeslaMate dashboards included) and TeslaMateApi (REST API, for example for Home Assistant) in one container. Image built by GitHub Actions from the official upstream images. See https://github.com/jjermany/teslamate-aio</Overview>
   <Category>Tools: Other:</Category>
   <WebUI>http://[IP]:[PORT:4000]/</WebUI>
   <TemplateURL>https://raw.githubusercontent.com/jjermany/teslamate-aio/main/unraid/teslamate-aio.xml</TemplateURL>
@@ -23,9 +23,12 @@
   <Requires/>
   <Config Name="TeslaMate Web UI" Target="4000" Default="4000" Mode="tcp" Description="TeslaMate web interface (sign in with your Tesla tokens here)" Type="Port" Display="always" Required="true" Mask="false">4000</Config>
   <Config Name="Grafana" Target="3000" Default="3000" Mode="tcp" Description="Grafana dashboards. Default login admin / admin, you are asked to change it." Type="Port" Display="always" Required="true" Mask="false">3000</Config>
+  <Config Name="TeslaMate API" Target="8080" Default="8080" Mode="tcp" Description="TeslaMateApi REST API (for example for Home Assistant). Read endpoints such as status and drives need no token: keep this port on your home network or put an access check in front of it." Type="Port" Display="always" Required="false" Mask="false">8080</Config>
   <Config Name="Database folder" Target="/var/lib/postgresql" Default="/mnt/user/appdata/teslamate-aio/postgres" Mode="rw" Description="PostgreSQL data: all your drives and charges" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/teslamate-aio/postgres</Config>
   <Config Name="Grafana folder" Target="/var/lib/grafana" Default="/mnt/user/appdata/teslamate-aio/grafana" Mode="rw" Description="Grafana settings and your password" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/teslamate-aio/grafana</Config>
   <Config Name="ENCRYPTION_KEY" Target="ENCRYPTION_KEY" Default="" Mode="" Description="Long random string that encrypts your Tesla tokens. Keep a copy: you need it if you rebuild." Type="Variable" Display="always" Required="true" Mask="true"/>
   <Config Name="DATABASE_PASS" Target="DATABASE_PASS" Default="teslamate" Mode="" Description="Internal database password (the database is not reachable from outside the container)" Type="Variable" Display="advanced" Required="false" Mask="true">teslamate</Config>
   <Config Name="TZ" Target="TZ" Default="America/Chicago" Mode="" Description="Time zone" Type="Variable" Display="always" Required="false" Mask="false">America/Chicago</Config>
+  <Config Name="API_TOKEN" Target="API_TOKEN" Default="" Mode="" Description="TeslaMateApi token, at least 32 characters. Needed for commands and logging control (send it as 'Authorization: Bearer &lt;token&gt;'). Read endpoints do not use it." Type="Variable" Display="always" Required="false" Mask="true"/>
+  <Config Name="ENABLE_COMMANDS" Target="ENABLE_COMMANDS" Default="false" Mode="" Description="Allow TeslaMateApi to send commands to the car. Also enable the command groups you want with extra variables such as COMMANDS_CLIMATE=true or COMMANDS_CHARGING=true (see the README)." Type="Variable" Display="advanced" Required="false" Mask="false">false</Config>
 </Container>

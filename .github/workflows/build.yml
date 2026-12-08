@@ -102,12 +102,14 @@ jobs:
       - name: Smoke test (fresh install)
         run: |
           docker run -d --name aio -e ENCRYPTION_KEY=ci-test-key-0123456789 \
-            -p 4000:4000 -p 3000:3000 teslamate-aio:ci
+            -p 4000:4000 -p 3000:3000 -p 8080:8080 teslamate-aio:ci
           for i in $(seq 1 60); do
             tm=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:4000/ || true)
             gf=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:3000/api/health || true)
-            echo "attempt $i: teslamate=$tm grafana=$gf"
-            if [[ "$tm" =~ ^(200|302)$ && "$gf" == 200 ]]; then ok=1; break; fi
+            # readyz turns 200 once TeslaMateApi has its database and MQTT connections.
+            api=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/api/readyz || true)
+            echo "attempt $i: teslamate=$tm grafana=$gf api=$api"
+            if [[ "$tm" =~ ^(200|302)$ && "$gf" == 200 && "$api" == 200 ]]; then ok=1; break; fi
             sleep 5
           done
           if [ -z "${ok:-}" ]; then docker logs aio; exit 1; fi
@@ -118,6 +120,15 @@ jobs:
           curl -sf -b jar "http://localhost:3000/api/datasources/uid/$uid/health" | tee /dev/stderr | jq -e '.status == "OK"'
           n=$(curl -sf -b jar 'http://localhost:3000/api/search?type=dash-db&limit=500' | jq length)
           echo "dashboards: $n"; [ "$n" -gt 10 ]
+          # TeslaMateApi reads TeslaMate's tables (retried while TeslaMate
+          # finishes its first-start migrations) and TeslaMate uses MQTT.
+          for i in $(seq 1 12); do
+            cars=$(curl -sf http://localhost:8080/api/v1/cars || true)
+            echo "$cars" | jq -e '.data | has("cars")' >/dev/null 2>&1 && break
+            sleep 5
+          done
+          echo "api cars: $cars"; echo "$cars" | jq -e '.data | has("cars")'
+          docker logs aio 2>&1 | grep -c "MQTT connection has been established"
           docker rm -f aio
 
       # Same image built on the previous Postgres major version, to test the
@@ -160,7 +171,7 @@ jobs:
           [ "$(q new 'SHOW server_version_num' | cut -c1-2)" = "$PG_MAJOR" ]
           [ "$(q new "SELECT name FROM geofences WHERE name = 'UPGRADE-MARKER'")" = UPGRADE-MARKER ]
           [ "$(q new 'SELECT count(*) FROM schema_migrations')" -ge "$before" ]
-          docker logs new 2>&1 | grep -q "Upgrade to PostgreSQL $PG_MAJOR complete"
+          docker logs new 2>&1 | grep -c "Upgrade to PostgreSQL $PG_MAJOR complete"
           # Only the new version's folder is left.
           left=$(docker exec new ls /var/lib/postgresql)
           echo "database folder: $left"
