@@ -23,7 +23,8 @@ To update on Unraid: Docker tab, "Check for Updates", then apply the update.
     docker build -t teslamate-aio:latest .
 
 Build arguments (all optional): `TESLAMATE_TAG` (default `latest`),
-`GRAFANA_VERSION` (default `13.3.2`, match upstream's grafana/Dockerfile),
+`GRAFANA_VERSION` (default `13.3.1`; the workflow reads it from the released
+`teslamate/grafana` image, so set it to match that when building by hand),
 `POSTGRES_TAG` (default `19-trixie`, match upstream's install docs).
 
 ## Install the container

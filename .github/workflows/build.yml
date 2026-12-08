@@ -35,6 +35,15 @@ jobs:
 
       - uses: docker/setup-buildx-action@v3
 
+      # Use the same Grafana release as the published teslamate/grafana image,
+      # so a weekly rebuild follows upstream when it moves to a new Grafana.
+      - name: Read upstream Grafana version
+        run: |
+          v=$(docker run --rm --pull always --entrypoint grafana "teslamate/grafana:$TESLAMATE_TAG" --version | awk '{print $NF}')
+          [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "could not read Grafana version: '$v'"; exit 1; }
+          echo "Grafana version: $v"
+          echo "GRAFANA_VERSION=$v" >> "$GITHUB_ENV"
+
       - name: Build for testing
         uses: docker/build-push-action@v6
         with:
@@ -42,7 +51,9 @@ jobs:
           load: true
           pull: true
           tags: teslamate-aio:ci
-          build-args: TESLAMATE_TAG=${{ env.TESLAMATE_TAG }}
+          build-args: |
+            TESLAMATE_TAG=${{ env.TESLAMATE_TAG }}
+            GRAFANA_VERSION=${{ env.GRAFANA_VERSION }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -101,5 +112,7 @@ jobs:
           platforms: linux/amd64
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          build-args: TESLAMATE_TAG=${{ env.TESLAMATE_TAG }}
+          build-args: |
+            TESLAMATE_TAG=${{ env.TESLAMATE_TAG }}
+            GRAFANA_VERSION=${{ env.GRAFANA_VERSION }}
           cache-from: type=gha

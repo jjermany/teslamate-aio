@@ -6,7 +6,7 @@
 # builder (no BuildKit-only syntax), so it builds directly on Unraid.
 
 ARG TESLAMATE_TAG=latest
-ARG GRAFANA_VERSION=13.3.2
+ARG GRAFANA_VERSION=13.3.1
 ARG POSTGRES_TAG=19-trixie
 
 FROM teslamate/teslamate:${TESLAMATE_TAG} AS teslamate
