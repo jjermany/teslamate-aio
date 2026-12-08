@@ -13,7 +13,7 @@
   <Category>Tools: Other:</Category>
   <WebUI>http://[IP]:[PORT:4000]/</WebUI>
   <TemplateURL>https://raw.githubusercontent.com/jjermany/teslamate-aio/main/unraid/teslamate-aio.xml</TemplateURL>
-  <Icon>https://raw.githubusercontent.com/teslamate-org/teslamate/main/website/static/img/logo.png</Icon>
+  <Icon>https://raw.githubusercontent.com/simonsickle/unraid-templates/main/teslamate/logo.png</Icon>
   <ExtraParams>--stop-timeout 60</ExtraParams>
   <PostArgs/>
   <CPUset/>
