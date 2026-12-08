@@ -1,0 +1,31 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>TeslaMate-AIO</Name>
+  <Repository>ghcr.io/jjermany/teslamate-aio:latest</Repository>
+  <Registry>https://github.com/jjermany/teslamate-aio/pkgs/container/teslamate-aio</Registry>
+  <Network>bridge</Network>
+  <MyIP/>
+  <Shell>bash</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/jjermany/teslamate-aio/issues</Support>
+  <Project>https://github.com/teslamate-org/teslamate</Project>
+  <Overview>TeslaMate with PostgreSQL and Grafana (TeslaMate dashboards included) in one container. Image built by GitHub Actions from the official upstream images. See https://github.com/jjermany/teslamate-aio</Overview>
+  <Category>Tools: Other:</Category>
+  <WebUI>http://[IP]:[PORT:4000]/</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/jjermany/teslamate-aio/main/unraid/teslamate-aio.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/teslamate-org/teslamate/main/website/static/img/logo.png</Icon>
+  <ExtraParams>--stop-timeout 60</ExtraParams>
+  <PostArgs/>
+  <CPUset/>
+  <DateInstalled/>
+  <DonateText/>
+  <DonateLink/>
+  <Requires/>
+  <Config Name="TeslaMate Web UI" Target="4000" Default="4000" Mode="tcp" Description="TeslaMate web interface (sign in with your Tesla tokens here)" Type="Port" Display="always" Required="true" Mask="false">4000</Config>
+  <Config Name="Grafana" Target="3000" Default="3000" Mode="tcp" Description="Grafana dashboards. Default login admin / admin, you are asked to change it." Type="Port" Display="always" Required="true" Mask="false">3000</Config>
+  <Config Name="Database folder" Target="/var/lib/postgresql" Default="/mnt/user/appdata/teslamate-aio/postgres" Mode="rw" Description="PostgreSQL data: all your drives and charges" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/teslamate-aio/postgres</Config>
+  <Config Name="Grafana folder" Target="/var/lib/grafana" Default="/mnt/user/appdata/teslamate-aio/grafana" Mode="rw" Description="Grafana settings and your password" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/teslamate-aio/grafana</Config>
+  <Config Name="ENCRYPTION_KEY" Target="ENCRYPTION_KEY" Default="" Mode="" Description="Long random string that encrypts your Tesla tokens. Keep a copy: you need it if you rebuild." Type="Variable" Display="always" Required="true" Mask="true"/>
+  <Config Name="DATABASE_PASS" Target="DATABASE_PASS" Default="teslamate" Mode="" Description="Internal database password (the database is not reachable from outside the container)" Type="Variable" Display="advanced" Required="false" Mask="true">teslamate</Config>
+  <Config Name="TZ" Target="TZ" Default="America/Chicago" Mode="" Description="Time zone" Type="Variable" Display="always" Required="false" Mask="false">America/Chicago</Config>
+</Container>

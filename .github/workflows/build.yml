@@ -1,0 +1,105 @@
+name: Build image
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["README.md", "unraid/**"]
+  pull_request:
+  # Rebuild weekly so the image picks up new TeslaMate, Grafana and Postgres
+  # patch releases from the upstream images.
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      teslamate_tag:
+        description: "teslamate/teslamate and teslamate/grafana tag"
+        default: "latest"
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/teslamate-aio
+  TESLAMATE_TAG: ${{ inputs.teslamate_tag || 'latest' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build for testing
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          pull: true
+          tags: teslamate-aio:ci
+          build-args: TESLAMATE_TAG=${{ env.TESLAMATE_TAG }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test (Postgres, TeslaMate and Grafana all come up)
+        run: |
+          docker run -d --name aio -e ENCRYPTION_KEY=ci-test-key-0123456789 \
+            -p 4000:4000 -p 3000:3000 teslamate-aio:ci
+          for i in $(seq 1 60); do
+            tm=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:4000/ || true)
+            gf=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:3000/api/health || true)
+            echo "attempt $i: teslamate=$tm grafana=$gf"
+            if [[ "$tm" =~ ^(200|302)$ && "$gf" == 200 ]]; then ok=1; break; fi
+            sleep 5
+          done
+          if [ -z "${ok:-}" ]; then docker logs aio; exit 1; fi
+          # The provisioned datasource must reach the database.
+          curl -sf -c jar -H 'Content-Type: application/json' \
+            -d '{"user":"admin","password":"admin"}' http://localhost:3000/login >/dev/null
+          uid=$(curl -sf -b jar http://localhost:3000/api/datasources | jq -r '.[0].uid')
+          curl -sf -b jar "http://localhost:3000/api/datasources/uid/$uid/health" | tee /dev/stderr | jq -e '.status == "OK"'
+          n=$(curl -sf -b jar 'http://localhost:3000/api/search?type=dash-db&limit=500' | jq length)
+          echo "dashboards: $n"; [ "$n" -gt 10 ]
+
+      - name: Read upstream TeslaMate version
+        id: ver
+        run: |
+          v=$(docker run --rm --entrypoint cat teslamate-aio:ci /opt/app/releases/start_erl.data 2>/dev/null | awk '{print $2}' || true)
+          [ -z "$v" ] && v=$(docker run --rm --entrypoint sh teslamate-aio:ci -c 'ls /opt/app/releases | grep -E "^[0-9]+\." | sort -V | tail -1')
+          echo "teslamate=$v" >> "$GITHUB_OUTPUT"
+          echo "TeslaMate version: $v"
+
+      - name: Image tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' && env.TESLAMATE_TAG == 'latest' }}
+            type=raw,value=${{ steps.ver.outputs.teslamate }},enable=${{ github.ref == 'refs/heads/main' && steps.ver.outputs.teslamate != '' }}
+            type=sha,format=short
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          platforms: linux/amd64
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: TESLAMATE_TAG=${{ env.TESLAMATE_TAG }}
+          cache-from: type=gha
