@@ -72,7 +72,7 @@ guide).
    (for example `wget -P /boot/config/plugins/dockerMan/templates-user/ https://raw.githubusercontent.com/jjermany/teslamate-aio/main/unraid/teslamate-aio.xml`).
 2. Docker tab, Add Container, choose **TeslaMate-AIO** from the template list.
 3. Set `ENCRYPTION_KEY` to a long random string and save a copy of it somewhere.
-4. Change the host ports if 4000, 3000 or 8080 are already used by another container.
+4. Change the host ports if 4000, 3000, 8080 or 1883 are already used by another container.
 5. Apply.
 
 ## First use
@@ -82,12 +82,11 @@ guide).
 3. In TeslaMate, Settings, URLs: set the Web App and Dashboards URLs.
 4. The battery degradation views are the "Battery Health" and "Projected Range" dashboards.
 
-## TeslaMate API (Home Assistant)
+## TeslaMate API
 
 TeslaMateApi answers on port 8080 (or the host port you chose in the
 template), for example `http://<server-ip>:8080/api/v1/cars`. Inside the
-container TeslaMate publishes to a private MQTT broker that only the API uses;
-it is not reachable from outside.
+container TeslaMate publishes to an MQTT broker for the API.
 
 - **Read endpoints need no token.** Anyone who can reach the port can read the
   car's status, location and history, so keep it on your home network. If you
@@ -101,6 +100,20 @@ it is not reachable from outside.
   Send the token as `Authorization: Bearer <token>`.
 - `/api/v1/globalsettings` returns an error until TeslaMate's Settings → URLs
   are filled in (an upstream quirk).
+
+## MQTT (HedgieMate notifications, Home Assistant)
+
+By default the MQTT broker is private to the container. To let other devices
+use it, for example HedgieMate's notifier or Home Assistant's MQTT
+integration, set `MQTT_USERNAME` and `MQTT_PASSWORD` in the template. The
+broker then answers on port 1883 (or the host port you chose) and every
+client must log in with that username and password; TeslaMate and the API use
+it automatically. Leave both empty to keep MQTT private.
+
+MQTT on port 1883 is not encrypted: use it on your home network only, not
+through a public tunnel. TeslaMate publishes under `teslamate/cars/<id>/...`.
+
+## Home Assistant
 
 In Home Assistant, the REST integration can poll for example
 `/api/v1/cars/1/status`:

@@ -70,7 +70,6 @@ COPY --from=teslamateapi /opt/app/app /opt/teslamateapi/teslamateapi
 RUN chmod 555 /opt/teslamateapi/teslamateapi
 
 COPY rootfs/supervisord.conf /etc/supervisord.conf
-COPY rootfs/mosquitto.conf /etc/mosquitto/aio.conf
 COPY rootfs/entrypoint.sh /usr/local/bin/aio-entrypoint.sh
 RUN chmod 755 /usr/local/bin/aio-entrypoint.sh
 
@@ -115,7 +114,7 @@ ENV LANG=C.UTF-8 \
 # PGDATA comes from the postgres image (/var/lib/postgresql/<major>/docker),
 # so mount the host folder at /var/lib/postgresql, as upstream's compose does.
 VOLUME ["/var/lib/postgresql", "/var/lib/grafana"]
-EXPOSE 4000 3000 8080
+EXPOSE 4000 3000 8080 1883
 
 HEALTHCHECK --interval=60s --timeout=5s --start-period=120s --retries=3 \
     CMD bash -c 'pg_isready -q -h 127.0.0.1 && exec 3<>/dev/tcp/127.0.0.1/4000 && exec 4<>/dev/tcp/127.0.0.1/3000 && exec 5<>/dev/tcp/127.0.0.1/8080'

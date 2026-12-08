@@ -257,5 +257,43 @@ fi
 
 run_pg pg_ctl -D "$PGDATA" -m fast -w -t 600 stop >/dev/null
 
-log "Starting PostgreSQL, TeslaMate (:4000) and Grafana (:3000)"
+# --------------------------------------------------------------------------
+# MQTT broker
+# --------------------------------------------------------------------------
+
+# Without a login the broker only listens inside the container (TeslaMate ->
+# TeslaMateApi). With MQTT_USERNAME and MQTT_PASSWORD set it also accepts
+# clients from the network on port 1883, for example HedgieMate's notifier,
+# and every client must log in. TeslaMate and TeslaMateApi read the same two
+# variables, so they log in with them too.
+MQTT_CONF_DIR=/run/aio
+mkdir -p "$MQTT_CONF_DIR"
+if [ -n "${MQTT_USERNAME:-}" ] || [ -n "${MQTT_PASSWORD:-}" ]; then
+    [ -n "${MQTT_USERNAME:-}" ] && [ -n "${MQTT_PASSWORD:-}" ] \
+        || die "set both MQTT_USERNAME and MQTT_PASSWORD to open MQTT to the network, or neither."
+    [[ "$MQTT_USERNAME" != *:* ]] || die "MQTT_USERNAME may not contain ':'."
+    rm -f "$MQTT_CONF_DIR/mosquitto.passwd"
+    mosquitto_passwd -b -c "$MQTT_CONF_DIR/mosquitto.passwd" "$MQTT_USERNAME" "$MQTT_PASSWORD" 2>/dev/null
+    chown mosquitto:mosquitto "$MQTT_CONF_DIR/mosquitto.passwd"
+    chmod 600 "$MQTT_CONF_DIR/mosquitto.passwd"
+    MQTT_LISTENER="listener 1883
+allow_anonymous false
+password_file $MQTT_CONF_DIR/mosquitto.passwd"
+    MQTT_NOTE="MQTT on :1883 (login required)"
+else
+    MQTT_LISTENER="listener 1883 127.0.0.1
+allow_anonymous true"
+    MQTT_NOTE="MQTT internal only"
+fi
+cat > "$MQTT_CONF_DIR/mosquitto.conf" <<EOF
+# Written by the entrypoint on every start.
+$MQTT_LISTENER
+persistence false
+log_dest stdout
+log_type error
+log_type warning
+EOF
+chmod 644 "$MQTT_CONF_DIR/mosquitto.conf"
+
+log "Starting PostgreSQL, TeslaMate (:4000), Grafana (:3000), TeslaMateApi (:8080), $MQTT_NOTE"
 exec /usr/bin/supervisord -n -c /etc/supervisord.conf

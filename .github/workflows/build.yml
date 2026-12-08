@@ -102,7 +102,7 @@ jobs:
       - name: Smoke test (fresh install)
         run: |
           docker run -d --name aio -e ENCRYPTION_KEY=ci-test-key-0123456789 \
-            -p 4000:4000 -p 3000:3000 -p 8080:8080 teslamate-aio:ci
+            -p 4000:4000 -p 3000:3000 -p 8080:8080 -p 1883:1883 teslamate-aio:ci
           for i in $(seq 1 60); do
             tm=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:4000/ || true)
             gf=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:3000/api/health || true)
@@ -129,7 +129,32 @@ jobs:
           done
           echo "api cars: $cars"; echo "$cars" | jq -e '.data | has("cars")'
           docker logs aio 2>&1 | grep -c "MQTT connection has been established"
+          # Without a login, MQTT must not be reachable from outside.
+          if docker run --rm --network host eclipse-mosquitto:2 \
+              mosquitto_pub -h 127.0.0.1 -p 1883 -t x -m y 2>/dev/null; then
+            echo "MQTT answered without a login"; exit 1
+          fi
           docker rm -f aio
+
+      - name: MQTT login test (broker open to the network)
+        run: |
+          docker run -d --name mq -e ENCRYPTION_KEY=ci-test-key-0123456789 \
+            -e MQTT_USERNAME=ci -e 'MQTT_PASSWORD=ci pass!' \
+            -p 8080:8080 -p 1883:1883 teslamate-aio:ci
+          for i in $(seq 1 60); do
+            [ "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/api/readyz || true)" = 200 ] && break
+            sleep 5
+          done
+          sleep 10
+          docker logs mq 2>&1 | grep -c "MQTT connection has been established"
+          m() { docker run --rm --network host eclipse-mosquitto:2 "$@"; }
+          if m mosquitto_pub -h 127.0.0.1 -p 1883 -t x -m y 2>/dev/null; then
+            echo "MQTT accepted an anonymous client"; exit 1
+          fi
+          m mosquitto_pub -h 127.0.0.1 -p 1883 -u ci -P 'ci pass!' -t teslamate/ci -m ok -r
+          got=$(m mosquitto_sub -h 127.0.0.1 -p 1883 -u ci -P 'ci pass!' -t teslamate/ci -C 1 -W 10)
+          echo "received: $got"; [ "$got" = ok ]
+          docker rm -f mq
 
       # Same image built on the previous Postgres major version, to test the
       # automatic upgrade of an existing database.
