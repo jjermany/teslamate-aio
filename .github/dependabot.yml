@@ -1,0 +1,8 @@
+# Weekly pull requests when the GitHub Actions used by the workflow release
+# new versions (the images themselves are refreshed by the weekly build).
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

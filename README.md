@@ -14,6 +14,19 @@ also pick a TeslaMate tag). Each build is smoke-tested before it is pushed:
 the container must start, TeslaMate and Grafana must answer, and Grafana's
 TeslaMate datasource must reach the database.
 
+The Monday build starts from scratch (no build cache) and picks up:
+
+- the newest TeslaMate release and its dashboards (`latest` tags);
+- the Grafana release that upstream's Grafana image ships;
+- PostgreSQL minor releases within the current major version;
+- Debian security updates (`apt-get upgrade`).
+
+A new PostgreSQL *major* version is not switched automatically, because the
+new version cannot read the existing data. When upstream's install guide moves
+to one, the workflow opens a GitHub issue with the migration steps. Dependabot
+opens pull requests when the GitHub Actions used by the workflow have new
+versions.
+
 Tags: `latest`, the TeslaMate version (for example `4.5.0`), and `sha-<commit>`.
 
 To update on Unraid: Docker tab, "Check for Updates", then apply the update.

@@ -20,6 +20,7 @@ FROM postgres:${POSTGRES_TAG}
 # TeslaMate runtime libraries (same set as upstream's runtime image) plus
 # supervisord. dash runs TeslaMate's own entrypoint script.
 RUN apt-get update \
+    && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends \
         ca-certificates dash libodbc2 libsctp1 libssl3t64 libstdc++6 supervisor tzdata \
     && apt-get clean \
