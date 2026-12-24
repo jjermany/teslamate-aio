@@ -8,15 +8,16 @@ from . import db, web
 from .config import Config
 
 log = logging.getLogger("charge-costs")
+IMPORT_WAIT = 60  # seconds that import-receipt waits for a pass that is running
 
 
 def serve(cfg):
-    if not cfg.enabled:
+    if cfg.enabled:
+        log.info("on; receipts: %s, Tesla billing: %s, hourly prices: %s",
+                 cfg.mail_user if cfg.mail_enabled else "off", "on" if cfg.tesla_enabled else "off",
+                 "on" if cfg.dcfc_key else "off (free daily feed)")
+    else:
         log.info("off (set CHARGE_COSTS_ENABLED=true to fill in charging costs)")
-        return 0
-    log.info("on; receipts: %s, Tesla billing: %s, hourly prices: %s",
-             cfg.mail_user if cfg.mail_enabled else "off", "on" if cfg.tesla_enabled else "off",
-             "on" if cfg.dcfc_key else "off (free daily feed)")
     from .engine import Engine
     engine, problem = None, None
     while True:
@@ -29,6 +30,10 @@ def serve(cfg):
                 conn.close()
                 if not ready:
                     raise RuntimeError("waiting for TeslaMate to create its tables")
+                if not cfg.enabled:
+                    # Its tables are there, empty, for the "Charge Cost
+                    # Sources" dashboard, which is installed either way.
+                    return 0
                 engine = Engine(cfg)
             engine.run()
             problem = None
@@ -91,6 +96,13 @@ def import_receipt(cfg, path):
     raw = sys.stdin.buffer.read() if path == "-" else open(path, "rb").read()
     engine = Engine(cfg)
     try:
+        # Not while a pass is matching bills: both would work on the same ones.
+        if not engine.lock(IMPORT_WAIT):
+            raise RuntimeError("another run is in progress; try again in a minute")
+    except BaseException:
+        engine.close()
+        raise
+    try:
         r = engine.add_receipt(parse_bytes(raw))
         engine.commit()
         print(f"{', '.join(filter(None, (r.network, r.station)))}: {r.kwh} kWh, {r.total} {r.currency or cfg.currency}, "
@@ -98,7 +110,10 @@ def import_receipt(cfg, path):
                  f"started {r.started_at.astimezone(cfg.tz):%Y-%m-%d %H:%M}"))
         engine.match_bills()
     finally:
-        engine.close()
+        try:
+            engine.unlock()
+        finally:
+            engine.close()
 
 
 def mail_test(cfg):

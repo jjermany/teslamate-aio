@@ -43,6 +43,9 @@ CREATE TABLE IF NOT EXISTS charge_costs.bills (
 );
 -- A receipt that only prints a day: started_at is then that day's first minute.
 ALTER TABLE charge_costs.bills ADD COLUMN IF NOT EXISTS date_only boolean NOT NULL DEFAULT false;
+-- A receipt without a time zone that reads as well in a neighbouring one: the
+-- start in those zones. Tried when no session started at started_at.
+ALTER TABLE charge_costs.bills ADD COLUMN IF NOT EXISTS other_starts timestamptz[];
 -- Emails that were looked at. Only one from a network with its own parser is
 -- kept under its Message-ID; any other under a hash, with no word of it.
 CREATE TABLE IF NOT EXISTS charge_costs.mail_seen (

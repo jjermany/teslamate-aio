@@ -129,8 +129,11 @@ For every finished fast charging session it uses the best cost it has:
 A price TeslaMate calculated from a geofence counts as an estimate. If a cost
 is wrong, type the right one in TeslaMate; to let the add-on fill it in again,
 clear the field. A bill is only used if one session fits it: started within 10
-minutes, with a matching amount of energy. Anything doubtful is left alone and
-listed in the "Charge Cost Sources" dashboard in Grafana.
+minutes, with a matching amount of energy. While a session that started at
+that time is still charging, the bill waits for it (for up to 3 days, in case
+TeslaMate never closes the session). Anything doubtful is left alone and
+listed in the "Charge Cost Sources" dashboard in Grafana. The dashboard is
+installed even while the add-on is off; it is then empty.
 
 Each time the container starts, and every few minutes after that, it looks for
 all fast charging sessions without a cost and fills in what it can.
@@ -173,11 +176,17 @@ publishes one, and the Tesla rate at Superchargers.
 Sales tax is added to estimates, except at Superchargers. The rate comes from
 your newest receipt, or from `CHARGE_COSTS_TAX_PERCENT`. Sessions
 older than 3 days get the price of the day they happened, if the feed has it
-(it keeps about 120 days). Older Supercharger sessions wait for Tesla's bill.
+(it keeps about 120 days), plus the station's session fee of today. Older Supercharger sessions wait for Tesla's bill.
 
 ### Receipt emails
 
-**Walmart** and **IONNA** have their own parser. A receipt from any other
+**Walmart** and **IONNA** have their own parser. Their receipts print times
+without a time zone, so the zone is worked out from when the email was sent.
+An email that took an hour to arrive looks like one sent at once from the
+next time zone: then the start is tried both ways, first as if the email was
+quick, and used the other way only if no session fits the first.
+
+A receipt from any other
 network is read by a general parser, and its cost is labelled
 "receipt (general)" with the sender's domain in the dashboard and in
 `charge-costs status`.
@@ -256,7 +265,8 @@ is asked at most once an hour, and only as described under "Charging costs".
 
 Run these in the container's console: `charge-costs status` (where each cost
 came from), `run` (also searches again for every bill that is still needed),
-`run --dry-run`, `mail-test`, `import-receipt`.
+`run --dry-run`, `mail-test`, `import-receipt` (waits up to a minute if a
+check is running, then asks you to try again).
 
 Less common variables: `CHARGE_COSTS_INTERVAL` (seconds between checks,
 default 180), `CHARGE_COSTS_LOOKBACK_DAYS` (90, how far back `mail-test`

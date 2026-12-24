@@ -35,6 +35,7 @@ class Receipt:
     currency: str | None = "USD"  # None: not printed, a bare "$" for example
     general: bool = False  # read by the general parser
     date_only: bool = False  # the receipt has a day but no start time
+    other_starts: tuple = ()  # the start read in other time zones that fit as well
 
 
 class _Text(HTMLParser):
@@ -125,15 +126,27 @@ def to_utc(start, end, sent, home):
 
     They are sent right after the session, so the zone is the one that puts
     the end just before the email. Falls back to the container's TZ.
+
+    Returns the start, the end, and other starts that are also possible. An
+    email that took an hour reads just as well as one sent at once from the
+    next zone, so every reading up to two hours late is kept; the sessions in
+    TeslaMate tell which one it was.
     """
+    utc = lambda moment, zone: moment.replace(tzinfo=zone).astimezone(timezone.utc)
+    first, starts = None, []
     for zone in [home, *US_ZONES]:
         delay = sent - end.replace(tzinfo=zone)
-        if timedelta(minutes=-3) <= delay <= timedelta(minutes=55):
-            break
-    else:
-        zone = home
-    return (start.replace(tzinfo=zone).astimezone(timezone.utc),
-            end.replace(tzinfo=zone).astimezone(timezone.utc))
+        if not timedelta(minutes=-3) <= delay <= timedelta(hours=2):
+            continue
+        if first is None and delay <= timedelta(minutes=55):
+            first = zone
+        if utc(start, zone) not in starts:
+            starts.append(utc(start, zone))
+    if first is None:
+        # Only a late reading fits, or none: then the container's zone.
+        first = home
+    started = utc(start, first)
+    return started, utc(end, first), [s for s in starts if s != started]
 
 
 def _tax_rate(tax, subtotal):
@@ -146,21 +159,21 @@ def parse_walmart(f, sent, home):
     end = local_time(f.after("End time"), fmt)
     receipt_no = f.after(r"Store location")
     tc = next((line for line in f.lines if line.startswith("TC #")), None)
-    started, ended = to_utc(start, end, sent, home)
+    started, ended, others = to_utc(start, end, sent, home)
     return Receipt("Walmart", tc or f"{receipt_no} {started.isoformat()}", receipt_no, started, ended,
                    f.number("Total energy billed"), f.number("Total includes all discounts, taxes and fees"),
-                   _tax_rate(f.number("Tax", False), f.number("Subtotal", False)))
+                   _tax_rate(f.number("Tax", False), f.number("Subtotal", False)), other_starts=others)
 
 
 def parse_ionna(f, sent, home):
     fmt = "%b %d, %Y, %I:%M:%S %p"
     start = local_time(f.after("Start Time"), fmt)
     end = local_time(f.after("End Time"), fmt)
-    started, ended = to_utc(start, end, sent, home)
+    started, ended, others = to_utc(start, end, sent, home)
     return Receipt("IONNA", f.after("Transaction ID"), f.after("Location"), started, ended,
                    f.number("Total Energy"), f.number("Total Cost"),
                    _tax_rate(f.number(r"Tax \(.*%\)|Tax", False), f.number("Sale Amount", False)),
-                   f.after("Currency", False) or "USD")
+                   f.after("Currency", False) or "USD", other_starts=others)
 
 
 # sender domain -> (subject, parser)
@@ -520,7 +533,7 @@ def parse_general(message, sent, home):
     # may not be unique. They only help to name the bill.
     numbers = sorted({text.strip() for _, text in f.texts("id") if re.fullmatch(r"[\w#./-]{3,64}", text.strip())})
     date_only = start_time is None
-    ended = None
+    ended, others = None, ()
     if date_only:
         started = datetime.combine(start_day, Time(0), home).astimezone(timezone.utc)
     else:
@@ -537,11 +550,11 @@ def parse_general(message, sent, home):
             started = begin.replace(tzinfo=zone).astimezone(timezone.utc)
             ended = finish.replace(tzinfo=end_zone).astimezone(timezone.utc) if finish else None
         elif finish is not None:
-            started, ended = to_utc(begin, finish, sent, home)
+            started, ended, others = to_utc(begin, finish, sent, home)
         else:
             started = begin.replace(tzinfo=home).astimezone(timezone.utc)
     # The same receipt always gets the same name, and two sessions never share
     # one, even if a network repeats its receipt numbers.
     number = hashlib.sha256(f"{numbers} {started.isoformat()} {total} {kwh}".encode()).hexdigest()[:16]
     return Receipt(domain, number, station, started, ended, kwh, total, None, currency,
-                   general=True, date_only=date_only)
+                   general=True, date_only=date_only, other_starts=others)

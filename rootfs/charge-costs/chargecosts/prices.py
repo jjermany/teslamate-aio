@@ -190,8 +190,10 @@ class Feed:
                     per_kwh, note = off_peak, note + ", off-peak"
                 else:
                     note += ", peak rate"
+            # The saved prices have no session fee: the station's fee of today.
             return Price(station["name"], station["network"], self.name, per_kwh=_dec(per_kwh),
-                         per_minute=_dec(per_minute), note=note)
+                         per_minute=_dec(per_minute), session_fee=_dec(station.get("session_fee")) or Decimal(0),
+                         note=note)
         raise NoPrice(f"no prices were saved around {moment.date()}")
 
     def _station(self, session):

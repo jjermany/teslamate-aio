@@ -124,6 +124,17 @@ def test_receipt_from_another_time_zone():
         assert receipts.parse_message(ionna(start, ZoneInfo(zone)), CENTRAL).started_at == start
 
 
+def test_late_receipt_keeps_both_readings_of_its_time_zone():
+    """Sent 58 minutes after the end, or 2 minutes before it one zone to the west: the email cannot tell."""
+    start = datetime(2026, 12, 1, 1, 30, tzinfo=timezone.utc)
+    r = receipts.parse_message(walmart(start, delay=58 * 60), CENTRAL)
+    assert sorted([r.started_at, *r.other_starts]) == [start, start + timedelta(hours=1)]
+    r = receipts.parse_message(walmart(start, delay=70 * 60), CENTRAL)  # or 10 minutes, one zone to the west
+    assert r.other_starts == [start]
+    r = receipts.parse_message(ionna(start), CENTRAL)  # sent at once: the first reading is the plain one
+    assert r.started_at == start and r.other_starts == [start - timedelta(hours=1)]
+
+
 def test_sender_is_checked():
     assert not receipts.find_parser("Walmart <help@walmart.com.evil.example>", "Charging session summary")
     assert not receipts.find_parser("Walmart <help@walmart.com>", "Your order")
@@ -947,6 +958,109 @@ def test_lasting_error_keeps_the_retry_limits(signed_in, imap, monkeypatch):
 
 
 # -- commands ----------------------------------------------------------------
+
+# -- the six findings of the last review --------------------------------------
+
+def test_receipt_waits_for_a_session_that_is_still_charging(world, imap):
+    start = NOW - timedelta(hours=2)
+    ended, charging = world.session(start), world.session(start + timedelta(minutes=4))
+    world.sql("UPDATE charging_processes SET end_date = NULL WHERE id = %s", charging)
+    assert offer(world, walmart(start)) == ("pending", "a session that started at that time has not ended yet")
+    assert world.cost(ended) is None
+    world.sql("UPDATE charging_processes SET end_date = start_date + interval '22 minutes', charge_energy_added = 40 "
+              "WHERE id = %s", charging)
+    run()
+    assert (world.cost(ended), world.cost(charging)) == (9.74, None)
+
+
+def test_general_receipt_with_a_time_waits_only_for_a_fast_charge(world, imap):
+    start = NOW - timedelta(hours=2)
+    ended, at_home = world.session(start), world.session(start, dc=False)
+    world.sql("UPDATE charging_processes SET end_date = NULL WHERE id = %s", at_home)
+    assert offer(world, voltco(start))[0] == "matched"
+    assert world.cost(ended) == 8.2
+    later = start + timedelta(hours=1)
+    ended, charging = world.session(later), world.session(later)
+    world.sql("UPDATE charging_processes SET end_date = NULL WHERE id = %s", charging)
+    assert offer(world, voltco(later, message_id="<v2@voltco.example>")) == (
+        "pending", "a session that started at that time has not ended yet")
+    assert world.cost(ended) is None
+
+
+def test_receipt_does_not_wait_for_a_session_left_open_for_days(world, imap):
+    start = NOW - timedelta(days=5)
+    ended, stuck = world.session(start), world.session(start)
+    world.sql("UPDATE charging_processes SET end_date = NULL WHERE id = %s", stuck)
+    assert offer(world, walmart(start))[0] == "matched"
+    assert world.cost(ended) == 9.74
+
+
+def test_receipt_an_hour_late_still_finds_its_session(world, imap):
+    start = (NOW - timedelta(hours=5)).replace(second=0)
+    sid = world.session(start)
+    assert offer(world, walmart(start, delay=58 * 60))[0] == "matched"
+    assert world.cost(sid) == 9.74
+    # also when no session started at either reading yet: it is found later
+    start2 = start - timedelta(hours=7)
+    assert offer(world, walmart(start2, delay=70 * 60, tc="5678"))[0] == "pending"
+    sid2 = world.session(start2)
+    run()
+    assert world.cost(sid2) == 9.74
+    # the bill now carries the start that was right
+    assert world.sql("SELECT started_at, other_starts FROM charge_costs.bills ORDER BY id") == [
+        (start, None), (start2, None)]
+
+
+def test_session_at_the_time_as_printed_comes_first(world, imap):
+    """The other reading of the time zone is only tried when no session fits the first."""
+    start = (NOW - timedelta(hours=5)).replace(second=0)
+    right, hour_before = world.session(start), world.session(start - timedelta(hours=1))
+    assert offer(world, walmart(start))[0] == "matched"
+    assert (world.cost(right), world.cost(hour_before)) == (9.74, None)
+
+
+def test_old_estimate_includes_the_session_fee(world):
+    day = (NOW - timedelta(days=40)).astimezone(CENTRAL).date()
+    feed(world, dict(station_ref="nrel:1", session_fee=1.5))
+    world.web.routes[f"/feed/history/{day}.json"] = {"nrel:1": [0.40, None, None]}
+    sid = world.session(NOW - timedelta(days=40), kwh=10)
+    run()
+    assert world.cost(sid) == 5.5  # 10 * 0.40 + 1.50
+
+
+def test_dashboard_works_while_the_add_on_is_off(world, monkeypatch):
+    monkeypatch.delenv("CHARGE_COSTS_ENABLED", raising=False)
+    world.sql("DROP SCHEMA charge_costs CASCADE")
+    assert cli.main(["serve"]) == 0
+    test_dashboard_queries(world)
+
+
+def test_bill_of_a_session_that_teslamate_opened_again(world, imap):
+    sid = world.session()
+    assert offer(world, walmart(NOW - timedelta(hours=2)))[0] == "matched"
+    world.sql("UPDATE charging_processes SET cost = NULL, end_date = NULL WHERE id = %s", sid)
+    run()  # must not fail
+    assert world.cost(sid) is None
+    world.sql("UPDATE charging_processes SET end_date = start_date + interval '22 minutes' WHERE id = %s", sid)
+    run()
+    assert world.cost(sid) == 9.74
+
+
+def test_import_does_not_run_beside_a_pass(world, tmp_path, capsys, monkeypatch):
+    from chargecosts.engine import LOCK
+    sid = world.session()
+    path = tmp_path / "r.eml"
+    path.write_bytes(walmart(NOW - timedelta(hours=2)).as_bytes())
+    monkeypatch.setattr(cli, "IMPORT_WAIT", 0)
+    world.sql("SELECT pg_advisory_lock(%s)", LOCK)  # a pass is running
+    assert cli.main(["import-receipt", str(path)]) == 1
+    assert "another run is in progress" in capsys.readouterr().err
+    assert world.cost(sid) is None and world.sql("SELECT count(*) FROM charge_costs.bills")[0][0] == 0
+    world.sql("SELECT pg_advisory_unlock(%s)", LOCK)
+    assert cli.main(["import-receipt", str(path)]) == 0
+    assert world.cost(sid) == 9.74
+    run()  # and the lock was given back
+
 
 def test_commands(world, imap, tmp_path, capsys, monkeypatch):
     sid = world.session()

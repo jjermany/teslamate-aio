@@ -24,6 +24,7 @@ BACK_OFF_ENDS = 14 * DAY  # after a session; later it is searched for only once
 LATE_FEES = 7  # days after a session in which Tesla can still add fees
 MAIL_BEFORE, MAIL_AFTER = 1 * DAY, 3 * DAY  # a receipt arrives in this time around its session
 TESLA_MARGIN = DAY
+OPEN_WAIT = "3 days"  # a bill waits this long for a session that TeslaMate has not closed
 
 
 def merge_days(ranges):
@@ -70,12 +71,26 @@ class Engine:
             self.said[topic] = message
             log.warning("%s: %s", topic, message)
 
-    def run(self):
+    def lock(self, wait=0):
+        """One at a time may collect and match bills. False: someone else still does, after `wait` seconds."""
         if self.conn.closed:
             self.conn = db.connect(self.cfg)
-        ok = db.query(self.conn, "SELECT pg_try_advisory_lock(%s) AS ok", (LOCK,))[0]["ok"]
+        deadline = time.monotonic() + wait
+        while True:
+            ok = db.query(self.conn, "SELECT pg_try_advisory_lock(%s) AS ok", (LOCK,))[0]["ok"]
+            self.conn.commit()
+            if ok or time.monotonic() >= deadline:
+                return ok
+            time.sleep(1)
+
+    def unlock(self):
+        # Everything worth keeping was committed step by step.
+        self.conn.rollback()
+        db.query(self.conn, "SELECT pg_advisory_unlock(%s)", (LOCK,))
         self.conn.commit()
-        if not ok:
+
+    def run(self):
+        if not self.lock():
             log.info("another run is in progress; try again in a minute")
             return
         try:
@@ -84,10 +99,7 @@ class Engine:
             self.match_bills()
             self.estimate()
         finally:
-            # Everything worth keeping was committed step by step.
-            self.conn.rollback()
-            db.query(self.conn, "SELECT pg_advisory_unlock(%s)", (LOCK,))
-            self.conn.commit()
+            self.unlock()
         if self.dry_run:
             log.info("dry run: nothing was saved")
 
@@ -246,7 +258,8 @@ class Engine:
         self.add_bill(dict(source=db.GENERAL if r.general else "receipt", external_id=f"{r.network}:{r.external_id}",
                            network=r.network, station=r.station, vin=None, started_at=r.started_at,
                            ended_at=r.ended_at, kwh=r.kwh, total=r.total, tax_rate=r.tax_rate,
-                           currency=r.currency or self.cfg.currency, date_only=r.date_only))
+                           currency=r.currency or self.cfg.currency, date_only=r.date_only,
+                           other_starts=list(r.other_starts) or None))
 
     def add_bill(self, bill):
         # Tesla adds idle and congestion fees later: a changed total is
@@ -254,13 +267,13 @@ class Engine:
         rows = db.query(self.conn, """
             INSERT INTO charge_costs.bills
                 (source, external_id, network, station, vin, started_at, ended_at, kwh, total, tax_rate, currency,
-                 date_only)
+                 date_only, other_starts)
             VALUES (%(source)s, %(external_id)s, %(network)s, %(station)s, %(vin)s, %(started_at)s, %(ended_at)s,
-                    %(kwh)s, %(total)s, %(tax_rate)s, %(currency)s, %(date_only)s)
+                    %(kwh)s, %(total)s, %(tax_rate)s, %(currency)s, %(date_only)s, %(other_starts)s::timestamptz[])
             ON CONFLICT (source, external_id) DO UPDATE
             SET total = EXCLUDED.total, kwh = EXCLUDED.kwh, ended_at = EXCLUDED.ended_at, status = 'pending'
             WHERE bills.total <> EXCLUDED.total
-            RETURNING id""", {"date_only": False, **bill})
+            RETURNING id""", {"date_only": False, "other_starts": None, **bill})
         if rows:
             log.info("%s: %s, %s kWh, %s %s", bill["source"], bill["station"] or bill["network"], bill["kwh"],
                      bill["total"], bill["currency"])
@@ -322,7 +335,10 @@ class Engine:
         for bill in db.query(self.conn, """
                 SELECT b.* FROM charge_costs.bills b JOIN charging_processes cp ON cp.id = b.charging_process_id
                 WHERE b.status <> 'pending' AND cp.cost IS NULL"""):
-            self.apply(bill, db.sessions(self.conn, "cp.id = %s", (bill["charging_process_id"],))[0])
+            # Not while TeslaMate has opened that session again: it is not in
+            # the list then, and gets its bill back when it has ended.
+            for session in db.sessions(self.conn, "cp.id = %s", (bill["charging_process_id"],)):
+                self.apply(bill, session)
             self.commit()
 
     def match(self, bill):
@@ -334,34 +350,20 @@ class Engine:
         if bill["currency"] != self.cfg.currency:
             return undecided(f"it is in {bill['currency']}, not {self.cfg.currency}")
         general, when = bill["source"] == db.GENERAL, "at that time"
-        if bill["charging_process_id"]:
-            found = db.sessions(self.conn, "cp.id = %s", (bill["charging_process_id"],))
-        else:
-            if bill["date_only"]:
-                # The receipt only prints a day: every session that started on it.
-                when = "on that day"
-                that_day = (str(self.cfg.tz), bill["started_at"].astimezone(self.cfg.tz).date())
-                # A fast charge at another network that is still going on may
-                # be the one: wait for it.
-                if db.query(self.conn, """
-                        SELECT 1 FROM charging_processes cp WHERE cp.end_date IS NULL
-                        AND (cp.start_date AT TIME ZONE 'UTC' AT TIME ZONE %s)::date = %s
-                        AND EXISTS (SELECT 1 FROM charges x
-                                    WHERE x.charging_process_id = cp.id AND x.fast_charger_present AND NOT COALESCE(
-                                        x.fast_charger_type LIKE 'Tesla%%' OR x.fast_charger_brand = 'Tesla', false))
-                        LIMIT 1""", that_day):
-                    return undecided("a fast charge on that day has not ended yet")
-                near = db.sessions(self.conn, """
-                    (cp.start_date AT TIME ZONE 'UTC' AT TIME ZONE %s)::date = %s
-                    AND NOT EXISTS (SELECT 1 FROM charge_costs.bills b WHERE b.charging_process_id = cp.id)""",
-                                   that_day)
-            else:
-                near = db.sessions(self.conn, """
-                    cp.start_date BETWEEN (%s AT TIME ZONE 'UTC') AND (%s AT TIME ZONE 'UTC')
-                    AND (%s::text IS NULL OR c.vin = %s)
-                    AND NOT EXISTS (SELECT 1 FROM charge_costs.bills b WHERE b.charging_process_id = cp.id)""",
-                                   (bill["started_at"] - START_TOLERANCE, bill["started_at"] + START_TOLERANCE,
-                                    bill["vin"], bill["vin"]))
+        # A fast charge at another network, which is all a general receipt is for.
+        fast = """ AND EXISTS (SELECT 1 FROM charges x WHERE x.charging_process_id = cp.id
+            AND x.fast_charger_present
+            AND NOT COALESCE(x.fast_charger_type LIKE 'Tesla%%' OR x.fast_charger_brand = 'Tesla', false))"""
+        # A session that TeslaMate has not closed yet may be the one, or may
+        # fit better than one that has ended: the bill waits for it. Not for
+        # ever, because TeslaMate can leave a session open after a problem.
+        def still_charging(where, args):
+            return db.query(self.conn, f"""
+                SELECT 1 FROM charging_processes cp JOIN cars c ON c.id = cp.car_id
+                WHERE cp.end_date IS NULL AND cp.start_date > (now() AT TIME ZONE 'UTC') - interval '{OPEN_WAIT}'
+                AND {where}{fast if general else ''} LIMIT 1""", args)
+
+        def fitting(near):
             if general:
                 # A receipt from the general parser is only for a fast charge
                 # whose cost is not settled: not at a Supercharger, not typed
@@ -370,13 +372,50 @@ class Engine:
                 # similar amount of energy would otherwise fit.
                 near = [s for s in near if s["dc"] and not s["tesla"] and s["kwh"] is not None
                         and db.owner(s) != "user"]
-            found = [s for s in near if kwh_fits(bill["kwh"], s["kwh"])]
+            return near, [s for s in near if kwh_fits(bill["kwh"], s["kwh"])]
+
+        start = bill["started_at"]
+        if bill["charging_process_id"]:
+            found = db.sessions(self.conn, "cp.id = %s", (bill["charging_process_id"],))
+        elif bill["date_only"]:
+            # The receipt only prints a day: every session that started on it.
+            when = "on that day"
+            that_day = (str(self.cfg.tz), start.astimezone(self.cfg.tz).date())
+            if still_charging("(cp.start_date AT TIME ZONE 'UTC' AT TIME ZONE %s)::date = %s", that_day):
+                return undecided("a fast charge on that day has not ended yet")
+            near, found = fitting(db.sessions(self.conn, """
+                (cp.start_date AT TIME ZONE 'UTC' AT TIME ZONE %s)::date = %s
+                AND NOT EXISTS (SELECT 1 FROM charge_costs.bills b WHERE b.charging_process_id = cp.id)""",
+                                              that_day))
             if near and not found:
-                return undecided(f"a session started {when}, but its energy does not fit")
+                return undecided("a session started on that day, but its energy does not fit")
+        else:
+            # The start as printed, then as read in another time zone that
+            # fits the email as well. The first with a session that fits wins.
+            near = found = []
+            for start in [bill["started_at"], *(bill["other_starts"] or [])]:
+                around = (start - START_TOLERANCE, start + START_TOLERANCE, bill["vin"], bill["vin"])
+                span = """cp.start_date BETWEEN (%s AT TIME ZONE 'UTC') AND (%s AT TIME ZONE 'UTC')
+                    AND (%s::text IS NULL OR c.vin = %s)"""
+                if still_charging(span, around):
+                    return undecided("a session that started at that time has not ended yet")
+                here, found = fitting(db.sessions(self.conn, span + """
+                    AND NOT EXISTS (SELECT 1 FROM charge_costs.bills b WHERE b.charging_process_id = cp.id)""",
+                                                  around))
+                near = near or here
+                if found:
+                    break
+            if near and not found:
+                return undecided("a session started at that time, but its energy does not fit")
         if not found:
             return undecided(f"no TeslaMate session {when}")
         if len(found) > 1:
             return undecided("more than one session fits")
+        if start != bill["started_at"]:
+            # It was the other time zone: the bill now says so.
+            db.query(self.conn, """
+                UPDATE charge_costs.bills SET ended_at = ended_at + (%s - started_at), started_at = %s,
+                       other_starts = NULL WHERE id = %s""", (start, start, bill["id"]))
         self.apply(bill, found[0])
 
     def apply(self, bill, session):
