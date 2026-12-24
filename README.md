@@ -315,3 +315,13 @@ rest:
 - Back up the two appdata folders and your `ENCRYPTION_KEY`.
 - Database data newer than the image's PostgreSQL, or more than one major
   version older, is never touched: the container stops with a message.
+
+## License
+
+The files in this repository are released under the [MIT License](LICENSE).
+
+The image also contains other projects under their own licenses,
+including [TeslaMate](https://github.com/teslamate-org/teslamate) (AGPL-3.0),
+[Grafana](https://github.com/grafana/grafana) (AGPL-3.0),
+[TeslaMateApi](https://github.com/tobiasehlert/teslamateapi) (MIT) and
+[PostgreSQL](https://www.postgresql.org/about/licence/) (PostgreSQL License).
