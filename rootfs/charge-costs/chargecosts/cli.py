@@ -142,13 +142,16 @@ def _tesla(cfg):
     return Tesla(cfg, db.Secrets(cfg))
 
 
-def _domain(store, domain):
-    """Checks the domain and remembers it: the sign-in comes back to https://<domain>/callback."""
+def _domain(domain):
     import re
     if not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}", domain, re.I):
         raise RuntimeError(f"{domain!r} is not a domain name such as car.example.com")
-    store.set("tesla_domain", domain.lower())
     return domain.lower()
+
+
+def _remember(store, domain):
+    """The sign-in comes back to https://<domain>/callback."""
+    store.set("tesla_domain", domain)
 
 
 def tesla_key(cfg, domain):
@@ -157,7 +160,8 @@ def tesla_key(cfg, domain):
     from cryptography.hazmat.primitives.asymmetric import ec
     from .tesla import KEY_PATH
     store = db.Secrets(cfg)
-    domain = _domain(store, domain)
+    domain = _domain(domain)
+    _remember(store, domain)
     pem = store.get("tesla_private_key")
     if pem:
         key = s.load_pem_private_key(pem.encode(), None)
@@ -210,9 +214,10 @@ def public_key_online(domain):
 
 def tesla_register(cfg, domain):
     tesla = _tesla(cfg)
-    domain = _domain(tesla.store, domain)
+    domain = _domain(domain)
     public_key_online(domain)
     tesla.register(domain)
+    _remember(tesla.store, domain)
     print("Registered. Next: charge-costs tesla-login")
 
 
@@ -236,9 +241,10 @@ def tesla_login(cfg):
 def tesla_setup(cfg, domain):
     """Key online, domain registered, signed in: each step is checked, and all can be done again."""
     tesla = _tesla(cfg)
-    domain = _domain(tesla.store, domain)
+    domain = _domain(domain)
     print(f"1. Public key: found at {public_key_online(domain)}")
     tesla.register(domain)
+    _remember(tesla.store, domain)  # not before: a mistyped domain fails above
     print(f"2. Registered {domain} with Tesla.")
     if tesla.signed_in():
         print("3. Already signed in to Tesla. To sign in again: charge-costs tesla-login")

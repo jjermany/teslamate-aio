@@ -115,6 +115,10 @@ def _tax_rate(tax, subtotal):
     return (tax / subtotal).quantize(Decimal("0.00001")) if tax is not None and subtotal else None
 
 
+# Receipts from other networks are listed in the log so a parser can be added.
+LOOKS_LIKE_RECEIPT = r"charg\w*.*\b(receipt|summary|invoice)\b|\b(receipt|invoice)\b.*\bcharg"
+
+
 def sender_domain(sender):
     return parseaddr(sender or "")[1].rpartition("@")[2].lower()
 
@@ -217,7 +221,8 @@ LABELS = _labels(LABELS)
 WALMART = _labels({
     "total": """total includes all discounts, taxes and fees|total includes all discounts, taxes, and fees|
         total including all discounts, taxes and fees|total with all discounts, taxes and fees""",
-    "kwh": "total energy billed|energy billed|billed energy|total kwh billed|kwh billed",
+    "kwh": """total energy billed|energy billed|billed energy|total billed energy|total kwh billed|kwh billed|
+        billed kwh|total billed kwh""",
     "station": "store location|store address|store",
 })
 IONNA = _labels({"total": "total cost", "kwh": "total energy", "station": "location", "id": "transaction id",
@@ -448,7 +453,7 @@ def check_figures(f, total, kwh):
     close = lambda a, b, slack=0: abs(a - b) <= CENTS + slack
     if subtotal is not None and tax is not None and not any(close(subtotal[0] + tax[0] + x, total[0]) for x in extras):
         raise ReceiptError("subtotal and tax do not add up to the total")
-    if subtotal is not None and price is not None:
+    if subtotal is not None and price is not None and subtotal[0] != 0:  # a free session still prints the price
         # A price is printed rounded: $0.45 is anything from 0.445 to 0.455.
         rounding = kwh * Decimal(1).scaleb(price.as_tuple().exponent) / 2
         if not any(close(kwh * price + x, subtotal[0], rounding) for x in extras):
@@ -497,8 +502,16 @@ def read_when_us(text):
     return day, clock, zone
 
 
-def parse_known(lines, sent, home, network, own, read=None):
-    """A receipt from a network whose wording is known: its own labels first, then the general ones."""
+def _figure(text):
+    m = re.search(r"\d[\d,]*(?:\.\d+)?|\.\d+", text)
+    return Decimal(m.group().replace(",", "")) if m else None
+
+
+def parse_known(lines, sent, home, network, own, read=None, billed=False):
+    """A receipt from a network whose wording is known: its own labels first, then the general ones.
+
+    `billed`: the network prints the energy delivered and the energy billed.
+    """
     readers = (Labelled(lines, own), Labelled(lines))
 
     def pick(get):
@@ -507,15 +520,34 @@ def parse_known(lines, sent, home, network, own, read=None):
             if value is not None:
                 return value
 
+    # The total and the energy of these networks were always read as the
+    # figure in the value, whatever stands around it: "$9.74 (Visa)".
+    def money(text):
+        value = read_money(text)
+        return value if value is not None or _figure(text) is None else (_figure(text), None)
+
+    def energy(text):
+        value = read_kwh(text)
+        return value if value is not None else _figure(text)
+
     f = readers[1]
-    total = pick(lambda f: f.one("total", read_money))
-    kwh = pick(lambda f: f.one("kwh", read_kwh))
+    total = pick(lambda f: f.one("total", money))
+    kwh = readers[0].one("kwh", energy)
+    if kwh is None:
+        # The energy delivered is never taken for the energy billed.
+        if billed and any(re.search(r"\bbilled\b", line, re.I) for line in lines):
+            raise ReceiptError("the energy billed could not be read")
+        kwh = f.one("kwh", energy)
     start, end, day = (f.when(field, read) for field in ("start", "end", "date"))
     start_day, start_time, zone = start or (None, None, None)
     start_day = start_day or (day[0] if day else None)
     # Unlike a receipt from an unknown network, never by its day alone.
-    missing = [name for name, value in (("total", total), ("energy in kWh", kwh),
-                                        ("start time", start_time and start_day)) if value is None]
+    # The end time tells the time zone, unless the receipt names one.
+    zoned = zone is not None or (end is not None and end[2] is not None)
+    missing = [name for name, there in (
+        ("total", total is not None), ("energy in kWh", kwh is not None),
+        ("start time", start_time is not None and start_day is not None),
+        ("end time", zoned or (end is not None and end[1] is not None))) if not there]
     if missing:
         raise ReceiptError("no " + ", no ".join(missing) + " found")
     if total[0] < 0:
@@ -530,7 +562,7 @@ def parse_known(lines, sent, home, network, own, read=None):
 
 
 def parse_walmart(lines, sent, home):
-    r = parse_known(lines, sent, home, "Walmart", WALMART, read_when_us)
+    r = parse_known(lines, sent, home, "Walmart", WALMART, read_when_us, billed=True)
     # Walmart's own number is the line "TC # ...", not a labelled field.
     r.external_id = (next((line for line in lines if line.startswith("TC #")), None)
                      or f"{r.station} {r.started_at.isoformat()}")

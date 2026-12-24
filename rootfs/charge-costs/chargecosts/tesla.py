@@ -36,7 +36,10 @@ class Tesla:
         """TESLA_REDIRECT_URI, or else /callback on the domain that was set up."""
         if self.cfg.tesla_redirect_uri:
             return self.cfg.tesla_redirect_uri
-        domain = self.store.get("tesla_domain")
+        try:
+            domain = self.store.get("tesla_domain")
+        except RuntimeError:  # saved with another ENCRYPTION_KEY
+            domain = None
         if not domain:
             raise ValueError("run charge-costs tesla-setup <domain> first, or set TESLA_REDIRECT_URI")
         return f"https://{domain}/callback"
@@ -46,8 +49,8 @@ class Tesla:
         try:
             self._access(force=True)
             return True
-        except (NotSignedIn, web.HttpError, KeyError, ValueError):
-            return False
+        except (NotSignedIn, web.HttpError, KeyError, ValueError, RuntimeError):
+            return False  # RuntimeError: saved with another ENCRYPTION_KEY
 
     def login_url(self):
         state = pysecrets.token_urlsafe(16)

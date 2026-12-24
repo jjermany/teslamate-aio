@@ -369,7 +369,42 @@ def test_ionna_with_small_changes_in_the_wording():
         assert what(read(ionna(reworded(IONNA, labels)))) == AS_IONNA, labels
 
 
-def test_walmart_and_ionna_need_a_start_time():
+def test_walmart_and_ionna_need_a_start_and_an_end_time():
     assert refused(walmart(reworded(WALMART, {"Start time": "Plugged"}))) == "no start time found"
     assert refused(walmart(reworded(WALMART, values={"Start time": "11/30/26"}))) == "no start time found"
     assert refused(ionna(reworded(IONNA, {"Total Cost": "Balance"}))) == "no total found"
+    # the end time tells the time zone: without it the start is not guessed
+    assert refused(walmart(reworded(WALMART, {"End time": "Finished"}))) == "no end time found"
+    assert refused(ionna(reworded(IONNA, without=["End Time"]))) == "no end time found"
+    zone = {"Start Time": "Nov 30, 2026, 8:30:00 PM EST"}
+    assert read(ionna(reworded(IONNA, values=zone, without=["End Time"]))).started_at == START
+
+
+def test_walmart_never_takes_the_energy_delivered_for_the_energy_billed():
+    apart = reworded(WALMART, values={"Total energy delivered": "20.400 kWh"}, without=["Price per kWh"])
+    for label in ("Billed kWh", "Total billed energy", "Energy billed"):
+        assert read(walmart(reworded(apart, {"Total energy billed": label}))).kwh == Decimal("20.000"), label
+    # a wording for it that is not known: refused, not swapped for the other figure
+    assert refused(walmart(reworded(apart, {"Total energy billed": "Energy you were billed for"}))) == (
+        "the energy billed could not be read")
+    assert refused(walmart(reworded(apart, values={"Total energy billed": "see below"}))) == (
+        "the energy billed could not be read")
+
+
+def test_walmart_and_ionna_values_with_words_around_the_figure():
+    """As before the labels became flexible: the figure in the value counts."""
+    noted = {"Total includes all discounts, taxes and fees": "$9.74 (Visa 1234)", "Total energy billed": "20.000 kWh*"}
+    assert what(read(walmart(reworded(WALMART, values=noted)))) == AS_WALMART
+    assert what(read(ionna(reworded(IONNA, values={"Total Cost": "4.22 USD paid", "Total Energy": "10.0000 kWh DC"})))
+                ) == AS_IONNA
+
+
+def test_free_session_still_prints_its_price():
+    free = {"Total includes all discounts, taxes and fees": "$0.00", "Subtotal": "$0.00", "Tax": "$0.00"}
+    r = read(walmart(reworded(WALMART, values=free)))
+    assert (r.total, r.kwh) == (Decimal("0.00"), Decimal("20.000"))
+
+
+def test_subject_that_looks_like_a_receipt():
+    assert receipts.looks_like_receipt("Your charging receipt") and receipts.looks_like_receipt("Invoice for EV charging")
+    assert not receipts.looks_like_receipt("Save on charging") and not receipts.looks_like_receipt(None)
