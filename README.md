@@ -184,7 +184,7 @@ older than 3 days get the price of the day they happened, if the feed has it
 without a time zone, so the zone is worked out from when the email was sent.
 An email that took an hour to arrive looks like one sent at once from the
 next time zone: then the start is tried both ways, first as if the email was
-quick, and used the other way only if no session fits the first.
+quick, and the other way only if no session at all started at that time.
 
 A receipt from any other
 network is read by a general parser, and its cost is labelled

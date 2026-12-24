@@ -391,7 +391,9 @@ class Engine:
                 return undecided("a session started on that day, but its energy does not fit")
         else:
             # The start as printed, then as read in another time zone that
-            # fits the email as well. The first with a session that fits wins.
+            # fits the email as well. The first reading at which any session
+            # started decides, also if that session has its bill already or
+            # does not fit: another zone is only tried when nothing started.
             near = found = []
             for start in [bill["started_at"], *(bill["other_starts"] or [])]:
                 around = (start - START_TOLERANCE, start + START_TOLERANCE, bill["vin"], bill["vin"])
@@ -399,12 +401,12 @@ class Engine:
                     AND (%s::text IS NULL OR c.vin = %s)"""
                 if still_charging(span, around):
                     return undecided("a session that started at that time has not ended yet")
-                here, found = fitting(db.sessions(self.conn, span + """
+                if not db.sessions(self.conn, span, around):
+                    continue
+                near, found = fitting(db.sessions(self.conn, span + """
                     AND NOT EXISTS (SELECT 1 FROM charge_costs.bills b WHERE b.charging_process_id = cp.id)""",
                                                   around))
-                near = near or here
-                if found:
-                    break
+                break
             if near and not found:
                 return undecided("a session started at that time, but its energy does not fit")
         if not found:

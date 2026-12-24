@@ -1013,11 +1013,20 @@ def test_receipt_an_hour_late_still_finds_its_session(world, imap):
 
 
 def test_session_at_the_time_as_printed_comes_first(world, imap):
-    """The other reading of the time zone is only tried when no session fits the first."""
+    """The other reading of the time zone is only tried when no session started at the first."""
     start = (NOW - timedelta(hours=5)).replace(second=0)
     right, hour_before = world.session(start), world.session(start - timedelta(hours=1))
     assert offer(world, walmart(start))[0] == "matched"
     assert (world.cost(right), world.cost(hour_before)) == (9.74, None)
+    # a second receipt for that time: its session has a bill, and the one an hour away is not taken instead
+    assert offer(world, walmart(start, tc="5678")) == ("pending", "no TeslaMate session at that time")
+    assert world.cost(hour_before) is None
+    # nor when the session at the printed time does not fit by its energy
+    start = start - timedelta(hours=6)
+    small, hour_before = world.session(start, kwh=4), world.session(start - timedelta(hours=1))
+    assert offer(world, walmart(start, tc="9012")) == (
+        "pending", "a session started at that time, but its energy does not fit")
+    assert world.cost(small) is world.cost(hour_before) is None
 
 
 def test_old_estimate_includes_the_session_fee(world):
