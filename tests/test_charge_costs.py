@@ -126,9 +126,10 @@ def test_receipt_from_another_time_zone():
 
 def test_late_receipt_keeps_both_readings_of_its_time_zone():
     """Sent 58 minutes after the end, or 2 minutes before it one zone to the west: the email cannot tell."""
-    start = datetime(2026, 12, 1, 1, 30, tzinfo=timezone.utc)
+    start, hour = datetime(2026, 12, 1, 1, 30, tzinfo=timezone.utc), timedelta(hours=1)
     r = receipts.parse_message(walmart(start, delay=58 * 60), CENTRAL)
-    assert sorted([r.started_at, *r.other_starts]) == [start, start + timedelta(hours=1)]
+    # as if sent at once comes first; then 58 minutes late (the truth) and 118 minutes late
+    assert (r.started_at, r.other_starts) == (start + hour, [start, start - hour])
     r = receipts.parse_message(walmart(start, delay=70 * 60), CENTRAL)  # or 10 minutes, one zone to the west
     assert r.other_starts == [start]
     r = receipts.parse_message(ionna(start), CENTRAL)  # sent at once: the first reading is the plain one
