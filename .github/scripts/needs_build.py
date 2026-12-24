@@ -69,16 +69,22 @@ def source_changed_since(revision):
     ).returncode != 0
 
 
-def main():
-    upstream = " ".join(f"{ref}@{upstream_digest(ref)}" for ref in os.environ["UPSTREAM_IMAGES"].split())
+def published_reason(upstream):
     config = json.loads(skopeo("--config", f"docker://{os.environ['IMAGE']}:latest"))
     labels = (config.get("config") or {}).get("Labels") or {}
     revision = labels.get("org.opencontainers.image.revision", "unknown")
-    reason = reason_to_build(
+    return reason_to_build(
         config, upstream, source_changed_since(revision), datetime.now(timezone.utc)
     )
-    print(f"::notice::Update check: {reason or 'nothing new'}")
-    build = bool(reason) or os.environ.get("ONLY_IF_UPDATED") != "true"
+
+
+def main():
+    upstream = " ".join(f"{ref}@{upstream_digest(ref)}" for ref in os.environ["UPSTREAM_IMAGES"].split())
+    build = True
+    if os.environ.get("ONLY_IF_UPDATED") == "true":
+        reason = published_reason(upstream)
+        build = reason is not None
+        print(f"::notice::Update check: {reason or 'nothing new, not building'}")
     with open(os.environ["GITHUB_OUTPUT"], "a") as out:
         out.write(f"upstream={upstream}\nbuild={str(build).lower()}\n")
 

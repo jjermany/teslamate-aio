@@ -73,3 +73,21 @@ def test_the_amd64_image_is_the_one_compared():
     }
     assert needs_build.amd64_digest(index, "sha256:whole") == "sha256:amd"
     assert needs_build.amd64_digest({"layers": []}, "sha256:whole") == "sha256:whole"
+
+
+def test_other_runs_build_without_reading_the_published_image(monkeypatch, tmp_path):
+    def registry(*args):
+        assert "--config" not in args, "read the published image"
+        return b'{"manifests": []}'
+
+    monkeypatch.setattr(needs_build, "skopeo", registry)
+    monkeypatch.setenv("UPSTREAM_IMAGES", "postgres:19-trixie")
+    monkeypatch.setenv("IMAGE", "ghcr.io/example/image")
+    monkeypatch.setenv("ONLY_IF_UPDATED", "false")
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "out"))
+
+    needs_build.main()
+
+    out = (tmp_path / "out").read_text()
+    assert "build=true" in out
+    assert "upstream=postgres:19-trixie@sha256:" in out
