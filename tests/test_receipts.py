@@ -397,6 +397,18 @@ def test_walmart_and_ionna_values_with_words_around_the_figure():
     assert what(read(walmart(reworded(WALMART, values=noted)))) == AS_WALMART
     assert what(read(ionna(reworded(IONNA, values={"Total Cost": "4.22 USD paid", "Total Energy": "10.0000 kWh DC"})))
                 ) == AS_IONNA
+    # but the value begins with the amount, and a minus stays a minus
+    total = "Total includes all discounts, taxes and fees"
+    for back in ("-$9.74 (Visa 1234)", "($9.74) refunded"):
+        assert refused(walmart(reworded(WALMART, values={total: back}))) == (
+            "it is a refund, not the receipt of one charging session")
+    assert refused(walmart(reworded(WALMART, values={total: "Visa 1234"}))) == "no total found"
+    # and a number that is not an amount of energy is not taken for one
+    for other in ("Meter 4411", "4411", "port 2 of 4"):
+        other = reworded(WALMART, values={"Total energy billed": other, "Total energy delivered": "20.000 kWh"})
+        assert refused(walmart(other)) in ("the energy billed could not be read",
+                                           "energy times price does not give the subtotal"), other
+    assert refused(ionna(reworded(IONNA, values={"Total Energy": "Meter 4411"}))) == "no energy in kWh found"
 
 
 def test_free_session_still_prints_its_price():

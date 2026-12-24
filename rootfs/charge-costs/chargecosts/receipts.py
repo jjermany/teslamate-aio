@@ -502,11 +502,6 @@ def read_when_us(text):
     return day, clock, zone
 
 
-def _figure(text):
-    m = re.search(r"\d[\d,]*(?:\.\d+)?|\.\d+", text)
-    return Decimal(m.group().replace(",", "")) if m else None
-
-
 def parse_known(lines, sent, home, network, own, read=None, billed=False):
     """A receipt from a network whose wording is known: its own labels first, then the general ones.
 
@@ -520,15 +515,20 @@ def parse_known(lines, sent, home, network, own, read=None, billed=False):
             if value is not None:
                 return value
 
-    # The total and the energy of these networks were always read as the
-    # figure in the value, whatever stands around it: "$9.74 (Visa)".
+    # The total and the energy of these networks were always read with words
+    # after the figure: "$9.74 (Visa)", "20.000 kWh*". The value still has to
+    # begin with the amount, sign included, or with the energy and its unit.
     def money(text):
-        value = read_money(text)
-        return value if value is not None or _figure(text) is None else (_figure(text), None)
+        words = text.split()
+        return next((value for value in (read_money(" ".join(words[:n])) for n in (len(words), 2, 1))
+                     if value is not None), None)
 
     def energy(text):
         value = read_kwh(text)
-        return value if value is not None else _figure(text)
+        if value is None:
+            m = re.match(r"(\d{1,3}(?:,\d{3})+|\d+)(\.\d+)?\s*kwh\b", text.strip(), re.I)
+            value = Decimal(m[1].replace(",", "") + (m[2] or "")) if m else None
+        return value
 
     f = readers[1]
     total = pick(lambda f: f.one("total", money))
