@@ -197,10 +197,10 @@ The general parser never guesses. It uses a receipt only if all of this holds:
 - It is not a refund, a monthly statement, an account top-up or an email that
   lists more than one session. A receipt that is only in an attached PDF is
   skipped.
-- Exactly one session fits it: not at a Supercharger, without a bill or a
-  cost entered by hand, started within 10 minutes of the receipt's start time
-  and with matching energy. If the receipt only has a date, exactly one such
-  session on that day.
+- Exactly one session fits it: a fast charge, not at a Supercharger, without
+  a bill or a cost entered by hand, started within 10 minutes of the receipt's
+  start time and with matching energy. If the receipt only has a date, exactly
+  one such session on that day, and none that day still charging.
 
 Anything else is left alone. The log says which field was missing, and
 unmatched receipts are listed in the dashboard with the reason. After an

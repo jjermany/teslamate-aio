@@ -424,6 +424,28 @@ class Labelled:
             raise ReceiptError(f"it has more than one {NAMES[field]}")
         return values.pop() if values else None
 
+    def when(self, field):
+        """The field's (date, time, zone), each None if not printed.
+
+        The date and the time may stand under two labels, such as "Start
+        date" and "Start time". Two different dates or two different times:
+        the receipt is not used.
+        """
+        days, clocks = set(), set()
+        for _, text in self.texts(field):
+            try:
+                day, clock, zone = read_when(text)
+            except ValueError:
+                continue
+            if day:
+                days.add(day)
+            if clock:
+                clocks.add((clock, zone))
+        if len(days) > 1 or len(clocks) > 1:
+            raise ReceiptError(f"it has more than one {NAMES[field]}")
+        clock, zone = clocks.pop() if clocks else (None, None)
+        return (days.pop() if days else None, clock, zone) if days or clock else None
+
     def first(self, field):
         """For a field that only describes the receipt: the first value printed."""
         return next((text.strip()[:80] for _, text in self.texts(field) if text.strip()), None)
@@ -464,7 +486,7 @@ def parse_general(message, sent, home):
 
     total = f.one("total", read_money)
     kwh = f.one("kwh", read_kwh)
-    start, end, day = (f.one(field, read_when) for field in ("start", "end", "date"))
+    start, end, day = (f.when(field) for field in ("start", "end", "date"))
     start_day, start_time, zone = start or (None, None, None)
     start_day = start_day or (day[0] if day else None)
     missing = [name for name, value in (("total", total), ("energy in kWh", kwh), ("start time or date", start_day))
@@ -494,7 +516,9 @@ def parse_general(message, sent, home):
 
     domain = sender_domain(message["From"]) or "unknown sender"
     station = f.first("station")
-    number = f.one("id", lambda text: text.strip() if re.fullmatch(r"[\w#./-]{3,64}", text.strip()) else None)
+    # Only names the bill. A receipt may print several numbers (transaction, order): the first one.
+    number = f.first("id")
+    number = number if number and re.fullmatch(r"[\w#./-]{3,64}", number) else None
     date_only = start_time is None
     ended = None
     if date_only:
@@ -506,11 +530,12 @@ def parse_general(message, sent, home):
             finish = datetime.combine(end[0] or start_day, end[1])
             if finish < begin and end[0] is None:
                 finish += timedelta(days=1)  # past midnight
-            if (end[2] is None) != (zone is None):
-                finish = None
+        # A zone printed next to one of the two times holds for the other.
+        end_zone = (end[2] if end else None) or zone
+        zone = zone or end_zone
         if zone is not None:
             started = begin.replace(tzinfo=zone).astimezone(timezone.utc)
-            ended = finish.replace(tzinfo=end[2]).astimezone(timezone.utc) if finish else None
+            ended = finish.replace(tzinfo=end_zone).astimezone(timezone.utc) if finish else None
         elif finish is not None:
             started, ended = to_utc(begin, finish, sent, home)
         else:

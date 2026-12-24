@@ -761,6 +761,28 @@ def test_receipt_with_only_a_date_and_no_session_that_day(world, imap):
     assert world.cost(sid) is None
 
 
+def test_general_receipt_is_never_for_charging_at_home(world, imap):
+    start = NOW - timedelta(hours=2)
+    home = world.session(start, dc=False)  # not a fast charge
+    assert offer(world, voltco(start)) == ("pending", "no TeslaMate session at that time")
+    assert offer(world, voltco(start, when=on_the_day(start), message_id="<v2@voltco.example>", total="8.30")) == (
+        "pending", "no TeslaMate session on that day")
+    assert world.cost(home) is None
+
+
+def test_receipt_with_only_a_date_waits_for_a_session_that_is_still_charging(world, imap):
+    start = NOW - timedelta(hours=2)
+    ended, charging = world.session(start), world.session(start)
+    world.sql("UPDATE charging_processes SET end_date = NULL WHERE id = %s", charging)
+    assert offer(world, voltco(start, when=on_the_day(start))) == (
+        "pending", "a session on that day has not ended yet")
+    assert world.cost(ended) is None
+    world.sql("UPDATE charging_processes SET end_date = start_date + interval '22 minutes', charge_energy_added = 40 "
+              "WHERE id = %s", charging)
+    run()
+    assert (world.cost(ended), world.cost(charging)) == (8.2, None)
+
+
 def test_emails_from_tesla_are_not_read(world, imap):
     sid = world.session()
     imap.box = [voltco(NOW - timedelta(hours=2), sender="Tesla <no-reply@tesla.com>")]

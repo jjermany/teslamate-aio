@@ -98,6 +98,25 @@ def test_layout_with_only_a_date():
 def test_time_zone_named_on_the_receipt():
     r = read(email(text="Session start: Nov 30, 2026 5:30 PM PST\nEnergy: 20.5 kWh\nTotal: $8.20\n"))
     assert r.started_at == START
+    # named next to one of the two times, it holds for both
+    r = read(email(text="Start time: Nov 30, 2026 5:30 PM\nEnd time: Nov 30, 2026 5:52 PM PST\n"
+                        "Energy: 20.5 kWh\nTotal: $8.20\n"))
+    assert (r.started_at, r.ended_at) == (START, END)
+    r = read(email(text="Start time: Nov 30, 2026 5:30 PM PST\nEnd time: Nov 30, 2026 5:52 PM\n"
+                        "Energy: 20.5 kWh\nTotal: $8.20\n"))
+    assert (r.started_at, r.ended_at) == (START, END)
+
+
+def test_date_and_time_under_two_labels():
+    r = read(email(html=table([("Start date", "Nov 30, 2026"), ("Start time", "7:30 PM"), ("End date", "Nov 30, 2026"),
+                               ("End time", "7:52 PM"), ("Energy", "20.5 kWh"), ("Total", "$8.20")])))
+    assert (r.started_at, r.ended_at, r.date_only) == (START, END, False)
+    assert read(email(text="Start date: Nov 30, 2026\nStarted: Nov 30, 2026 7:30 PM\nEnergy: 20.5 kWh\n"
+                           "Total: $8.20\n")).started_at == START  # the same day twice
+    assert refused(email(text="Start date: Nov 29, 2026\nStart time: Nov 30, 2026 7:30 PM\nEnergy: 20.5 kWh\n"
+                              "Total: $8.20\n")) == "it has more than one start time"
+    assert refused(email(text="Start date: Nov 30, 2026\nStart time: 7:30 PM\nStarted: 9:10 PM\n"
+                              "Energy: 20.5 kWh\nTotal: $8.20\n")) == "it has more than one start time"
 
 
 # -- strict figures ------------------------------------------------------------
@@ -118,7 +137,8 @@ def test_two_different_values_for_one_field_are_refused():
     assert refused(email(html=table(TABLE + [("Start time", "Nov 30, 2026 9:10 PM")]))) == \
         "it has more than one start time"
     assert refused(email(html=table(TABLE + [("Total energy", "11 kWh")]))) == "it has more than one energy in kWh"
-    assert refused(email(html=table(TABLE + [("Session ID", "VC-1002")]))) == "it has more than one receipt number"
+    # a second number, such as an order number, is no second value: it only names the receipt
+    assert read(email(html=table(TABLE + [("Order number", "ORD-77")]))).external_id == "VC-1001"
     assert read(email(html=table(TABLE + [("Amount paid", "$8.88")]))).total == Decimal("8.88")  # the same twice
 
 

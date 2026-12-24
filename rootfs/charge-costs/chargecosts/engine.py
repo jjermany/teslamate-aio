@@ -340,10 +340,16 @@ class Engine:
             if bill["date_only"]:
                 # The receipt only prints a day: every session that started on it.
                 when = "on that day"
+                that_day = (str(self.cfg.tz), bill["started_at"].astimezone(self.cfg.tz).date())
+                # A session that is still charging may be the one: wait for it.
+                if db.query(self.conn, """
+                        SELECT 1 FROM charging_processes cp WHERE cp.end_date IS NULL
+                        AND (cp.start_date AT TIME ZONE 'UTC' AT TIME ZONE %s)::date = %s LIMIT 1""", that_day):
+                    return undecided("a session on that day has not ended yet")
                 near = db.sessions(self.conn, """
                     (cp.start_date AT TIME ZONE 'UTC' AT TIME ZONE %s)::date = %s
                     AND NOT EXISTS (SELECT 1 FROM charge_costs.bills b WHERE b.charging_process_id = cp.id)""",
-                                   (str(self.cfg.tz), bill["started_at"].astimezone(self.cfg.tz).date()))
+                                   that_day)
             else:
                 near = db.sessions(self.conn, """
                     cp.start_date BETWEEN (%s AT TIME ZONE 'UTC') AND (%s AT TIME ZONE 'UTC')
@@ -352,10 +358,13 @@ class Engine:
                                    (bill["started_at"] - START_TOLERANCE, bill["started_at"] + START_TOLERANCE,
                                     bill["vin"], bill["vin"]))
             if general:
-                # A receipt from the general parser is only for a session whose
-                # cost is not settled: not at a Supercharger, not typed in by
-                # hand, and with its energy on record to compare.
-                near = [s for s in near if not s["tesla"] and s["kwh"] is not None and db.owner(s) != "user"]
+                # A receipt from the general parser is only for a fast charge
+                # whose cost is not settled: not at a Supercharger, not typed
+                # in by hand, and with its energy on record to compare. Never
+                # for charging at home, which a receipt with only a date and a
+                # similar amount of energy would otherwise fit.
+                near = [s for s in near if s["dc"] and not s["tesla"] and s["kwh"] is not None
+                        and db.owner(s) != "user"]
             found = [s for s in near if kwh_fits(bill["kwh"], s["kwh"])]
             if near and not found:
                 return undecided(f"a session started {when}, but its energy does not fit")
