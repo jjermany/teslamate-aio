@@ -48,6 +48,8 @@ class Price:
             if kwh is None:
                 raise NoPrice("TeslaMate recorded no energy for this session")
             return self.per_kwh * kwh + self.session_fee
+        if self.per_minute is None:
+            raise NoPrice(f"no price published for {self.station}")
         if minutes is None:
             raise NoPrice("TeslaMate recorded no duration for this session")
         return self.per_minute * minutes + self.session_fee
@@ -177,6 +179,8 @@ class Feed:
             if not found:
                 raise NoPrice(f"no price was published for {station['name']} on {date}")
             per_kwh, per_minute, off_peak = found
+            if per_kwh is None and per_minute is None:
+                raise NoPrice(f"no price was published for {station['name']} on {date}")
             note = f"price on {date}"
             if per_kwh is not None and off_peak is not None:
                 # Today's hours tell whether that was a cheap period.

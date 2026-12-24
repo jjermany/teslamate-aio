@@ -230,6 +230,43 @@ def test_mailbox_failure_does_not_stop_estimates(world, imap, monkeypatch):
     assert world.cost(sid) == 7.92
 
 
+class Raw:
+    """An email as the server holds it, for mail that Python cannot write out again."""
+
+    def __init__(self, data):
+        self.data = data
+
+    def as_bytes(self):
+        return self.data
+
+
+def test_unreadable_email_does_not_block_later_receipts(world, imap, monkeypatch):
+    undecodable = Raw(b"From: EV Charging at Walmart <help@walmart.com>\nSubject: Charging session summary\n"
+                      b"Date: " + format_datetime(NOW).encode() + b"\nMessage-ID: <bad@x>\nMIME-Version: 1.0\n"
+                      b'Content-Type: text/html; charset="no-such-charset"\n\n<p>hi</p>\n')
+    lost = walmart(NOW - timedelta(hours=6), tc="9", message_id="<lost@x>")
+    imap.box = [undecodable, lost, walmart(NOW - timedelta(hours=2))]
+    working = FakeImap.uid
+
+    def uid(self, command, *args):
+        if args == ("1", "(BODY.PEEK[])"):
+            return "OK", [None]  # the server does not hand this one over
+        return working(self, command, *args)
+    monkeypatch.setattr(FakeImap, "uid", uid)
+    sid = world.session()
+    run()
+    assert world.cost(sid) == 9.74  # the receipt after the two bad ones
+    seen = dict(world.sql("SELECT message_key, result FROM charge_costs.mail_seen"))
+    assert seen["<bad@x>"].startswith("failed: LookupError") and "<lost@x>" not in seen
+    # recorded: not downloaded again; the one the server kept back is
+    monkeypatch.setattr(FakeImap, "uid", working)
+    late = world.session(NOW - timedelta(hours=6))
+    imap.commands.clear()
+    run()
+    assert world.cost(late) == 9.74
+    assert [c[1] for c in imap.commands if c[-1] == "(BODY.PEEK[])"] == ["1"]
+
+
 # -- live prices -------------------------------------------------------------
 
 def test_feed_time_windows(world):
@@ -240,6 +277,45 @@ def test_feed_time_windows(world):
     sid = world.session(kwh=10)
     run()
     assert world.cost(sid) == 3.00
+
+
+def test_price_record_without_a_price_is_no_price(world):
+    day = lambda n: (NOW - timedelta(days=n)).astimezone(CENTRAL).date()
+    feed(world, dict(station_ref="nrel:1"))
+    world.web.routes[f"/feed/history/{day(50)}.json"] = {"nrel:1": [None, None, 0.10]}
+    world.web.routes[f"/feed/history/{day(40)}.json"] = {"nrel:1": [0.40, None, None]}
+    empty, later = (world.session(NOW - timedelta(days=n), kwh=10) for n in (50, 40))
+    run()
+    assert (world.cost(empty), world.cost(later)) == (None, 4.0)
+    detail = world.sql("SELECT detail FROM charge_costs.costs WHERE charging_process_id = %s", empty)[0][0]
+    assert f"no price was published for Walmart EV on {day(50)}" in detail
+    with pytest.raises(prices.NoPrice):
+        prices.Price("Walmart EV", "Walmart", "test").cost(Decimal(10), 20)
+
+
+def test_one_bad_session_does_not_stop_the_others(world, monkeypatch):
+    feed(world)
+    bad, later = world.session(NOW - timedelta(hours=5)), world.session()
+    lookup = prices.Prices.lookup
+    monkeypatch.setattr(prices.Prices, "lookup",
+                        lambda self, s, past=False: 1 / 0 if s["id"] == bad else lookup(self, s, past))
+    run()
+    assert (world.cost(bad), world.cost(later)) == (None, 7.92)
+    detail = world.sql("SELECT detail FROM charge_costs.costs WHERE charging_process_id = %s", bad)[0][0]
+    assert "ZeroDivisionError" in detail
+
+
+def test_bad_tax_setting_is_reported_and_does_not_stop_the_pass(world, monkeypatch, caplog):
+    monkeypatch.setenv("CHARGE_COSTS_TAX_PERCENT", "8.25%")
+    feed(world)
+    first, second = world.session(NOW - timedelta(hours=5), kwh=10), world.session(kwh=18)
+    run()
+    assert (world.cost(first), world.cost(second)) == (4.4, 7.92)  # no tax: there is no receipt either
+    assert "CHARGE_COSTS_TAX_PERCENT must be a number such as 8.25, not '8.25%'" in caplog.text
+    monkeypatch.setenv("CHARGE_COSTS_TAX_PERCENT", "8.25")
+    third = world.session(NOW - timedelta(hours=8), kwh=10)
+    run()
+    assert world.cost(third) == 4.76
 
 
 @pytest.mark.parametrize("clock,rate", [("23:30", 1), ("03:59", 1), ("04:00", 2), ("20:59", 2), ("21:00", 1)])
@@ -399,6 +475,63 @@ def test_tesla_problem_does_not_stop_the_rest(signed_in):
     sid = signed_in.session()
     run()  # history route is missing: HTTP 404
     assert signed_in.cost(sid) == 7.92
+
+
+def test_old_session_without_a_cost_is_searched_for_once(signed_in, imap):
+    """It must not keep the mailbox and Tesla searches at 2 years for good."""
+    w, path = signed_in, "/api/1/dx/charging/history"
+    w.web.routes[path] = {"data": []}
+    w.session(NOW - timedelta(days=400), tesla=True)  # nothing will ever price this one
+    days_back = lambda: [(NOW.date() - datetime.strptime(c[2].split()[1], "%d-%b-%Y").date()).days
+                         for c in imap.commands if c[0] == "SEARCH"]
+    asked = lambda: [c["query"]["startTime"] for c in w.web.calls if c["path"] == path]
+    cut = lambda days: (NOW - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    e = Engine(Config())
+    run(engine=e)
+    assert days_back()[0] >= 400 and asked()[0] <= cut(400)
+    e.last_mail = e.last_tesla = None  # the next time each is due
+    run(engine=e)
+    assert days_back()[-1] <= 91 and asked()[1] >= cut(91)
+    # a session that turns up later is searched for, once
+    w.session(NOW - timedelta(days=300))
+    e.last_mail = e.last_tesla = None
+    run(engine=e)
+    assert days_back()[-1] >= 300 and asked()[2] <= cut(300)
+    e.last_mail = e.last_tesla = None
+    run(engine=e)
+    assert days_back()[-1] <= 91 and asked()[3] >= cut(91) and len(asked()) == 4
+    e.close()
+
+
+def test_lasting_error_keeps_the_retry_limits(signed_in, imap, monkeypatch):
+    """serve() tries again every 15 seconds; Tesla, the mailbox and prices are not asked each time."""
+    w, path = signed_in, "/api/1/dx/charging/history"
+    monkeypatch.setenv("CHARGE_COSTS_ENABLED", "true")
+    w.web.routes[path] = {"data": []}
+    w.session(tesla=True)  # waits for Tesla's bill
+    w.session(NOW - timedelta(hours=5))  # no price is published for it
+    estimate = Engine.estimate
+
+    def fails_at_the_end(self):
+        estimate(self)
+        raise RuntimeError("a problem that stays")
+    monkeypatch.setattr(Engine, "estimate", fails_at_the_end)
+
+    class Stop(BaseException):
+        pass
+    pauses = []
+
+    def pause(seconds):
+        pauses.append(seconds)
+        if len(pauses) == 5:
+            raise Stop
+    monkeypatch.setattr(cli.time, "sleep", pause)
+    with pytest.raises(Stop):
+        cli.serve(Config())
+    assert pauses == [15] * 5  # five failed passes
+    assert sum(c["path"] == path for c in w.web.calls) == 1
+    assert sum(c[0] == "login" for c in imap.commands) == 1
+    assert sum(c["path"].startswith("/feed/") for c in w.web.calls) == 1
 
 
 # -- commands ----------------------------------------------------------------

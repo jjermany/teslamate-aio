@@ -5,9 +5,11 @@ Order of trust: a cost the user typed in > receipt or Tesla billing > estimate.
 import logging
 import time
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
-from . import db, receipts, web
+import psycopg2
+
+from . import db, receipts
 from .mailbox import Mailbox
 from .prices import CENT, NoPrice, Prices
 from .tesla import NotSignedIn, Tesla
@@ -31,11 +33,16 @@ class Engine:
         self.cfg, self.dry_run = cfg, dry_run
         self.conn = db.connect(cfg)
         self.prices = Prices(cfg)
+        # When each service was last asked. serve() keeps the engine after an
+        # error, so that a lasting problem cannot make it ask more often.
         self.last_mail = self.last_tesla = None
+        # Sessions without a cost that each service was already searched for.
+        self.mail_searched, self.tesla_searched = set(), set()
         self.said = {}
         self.retry_at = {}
 
     def close(self):
+        """Closes the database connection; run() opens a new one."""
         self.conn.close()
 
     def commit(self):
@@ -49,6 +56,8 @@ class Engine:
             log.warning("%s: %s", topic, message)
 
     def run(self):
+        if self.conn.closed:
+            self.conn = db.connect(self.cfg)
         ok = db.query(self.conn, "SELECT pg_try_advisory_lock(%s) AS ok", (LOCK,))[0]["ok"]
         self.conn.commit()
         if not ok:
@@ -67,54 +76,85 @@ class Engine:
         if self.dry_run:
             log.info("dry run: nothing was saved")
 
-    def lookback_days(self):
-        """Far enough back to cover the oldest fast charge without a cost."""
-        days = db.query(self.conn, """
-            SELECT extract(day FROM (now() AT TIME ZONE 'UTC') - min(cp.start_date))::int + 2 AS days
+    def lookback(self, searched):
+        """How many days back to read bills, and the sessions that covers.
+
+        Far enough for the oldest fast charge without a cost, but only once
+        per session: one that `searched` holds was looked for before, and a
+        session that never gets a cost must not keep the search at 2 years.
+        A bill that arrives later is new, so the usual days cover it.
+        """
+        rows = db.query(self.conn, """
+            SELECT cp.id, extract(day FROM (now() AT TIME ZONE 'UTC') - cp.start_date)::int + 2 AS days
             FROM charging_processes cp
             WHERE cp.cost IS NULL AND cp.end_date IS NOT NULL
               AND EXISTS (SELECT 1 FROM charges x WHERE x.charging_process_id = cp.id AND x.fast_charger_present)
-            """)[0]["days"] or 0
-        return max(self.cfg.lookback_days, min(days, MAX_LOOKBACK))
+            """)
+        days = [min(r["days"], MAX_LOOKBACK) for r in rows if r["id"] not in searched]
+        return max([self.cfg.lookback_days, *days]), {r["id"] for r in rows}
 
     # -- collecting -------------------------------------------------------
 
     def collect_mail(self):
         if not self.cfg.mail_enabled:
             return
+        # Not more often than the usual pause, also when a pass is repeated
+        # early after an error.
+        if self.last_mail is not None and time.monotonic() - self.last_mail < self.cfg.interval:
+            return
+        self.last_mail = time.monotonic()
         try:
+            days, missing = self.lookback(self.mail_searched)
+            complete = True
             with Mailbox(self.cfg) as box:
-                for key, headers, load in box.candidates(self.lookback_days()):
+                for key, headers, load in box.candidates(days):
                     if db.query(self.conn, "SELECT 1 FROM charge_costs.mail_seen WHERE message_key = %s", (key,)):
                         continue
-                    self.read_receipt(key, headers, load)
+                    complete &= self.read_receipt(key, headers, load)
                     self.commit()
+            if complete:
+                self.mail_searched = missing
             self.said.pop("receipts", None)
         except Exception as e:
             self.recover()
             self.warn_once("receipts", f"cannot read the mailbox: {e}")
 
     def read_receipt(self, key, headers, load):
+        """Reads one email and records the result. False: try it again later."""
         subject = f"{headers['Subject']!r} from {headers['From']}"
         if not receipts.find_parser(headers["From"], headers["Subject"]):
             result = "unsupported"
             log.warning("receipts: %s is from a network without a parser yet", subject)
         else:
+            message = load()
+            if message is None:
+                # The server did not hand it over. The next emails are still read.
+                self.warn_once(f"receipt {key}", f"could not download {subject}; trying again later")
+                return False
             try:
-                self.add_receipt(load())
+                receipt = receipts.parse_message(message, self.cfg.tz)
+            except Exception as e:
+                # Also mail that cannot be decoded at all, such as an unknown
+                # character set: one bad email must not block the ones after it.
+                reason = str(e) if isinstance(e, receipts.ReceiptError) else f"{type(e).__name__}: {e}"
+                result = f"failed: {reason}"
+                log.warning("receipts: could not read %s: %s", subject, reason)
+            else:
+                self.store_receipt(receipt)
                 result = "read"
-            except receipts.ReceiptError as e:
-                result = f"failed: {e}"
-                log.warning("receipts: could not read %s: %s", subject, e)
         db.query(self.conn, "INSERT INTO charge_costs.mail_seen (message_key, result) VALUES (%s, %s) "
                             "ON CONFLICT DO NOTHING", (key, result))
+        return True
 
     def add_receipt(self, message):
         r = receipts.parse_message(message, self.cfg.tz)
+        self.store_receipt(r)
+        return r
+
+    def store_receipt(self, r):
         self.add_bill(dict(source="receipt", external_id=f"{r.network}:{r.external_id}", network=r.network,
                            station=r.station, vin=None, started_at=r.started_at, ended_at=r.ended_at, kwh=r.kwh,
                            total=r.total, tax_rate=r.tax_rate, currency=r.currency))
-        return r
 
     def add_bill(self, bill):
         # Tesla adds idle and congestion fees later: a changed total is
@@ -151,10 +191,12 @@ class Engine:
         self.last_tesla = time.monotonic()
         try:
             tesla = Tesla(self.cfg, db.Secrets(self.cfg))
+            days, missing = self.lookback(self.tesla_searched)
             for car in db.query(self.conn, "SELECT vin FROM cars WHERE vin IS NOT NULL"):
-                for bill in tesla.history(car["vin"], now - timedelta(days=self.lookback_days())):
+                for bill in tesla.history(car["vin"], now - timedelta(days=days)):
                     self.add_bill(bill)
             self.commit()
+            self.tesla_searched = missing
             self.said.pop("tesla", None)
         except NotSignedIn as e:
             self.last_tesla = None  # try again as soon as the user signs in
@@ -228,7 +270,14 @@ class Engine:
     def tax_rate(self):
         """Set by the user, or the rate on the newest receipt."""
         if self.cfg.tax_percent:
-            return Decimal(self.cfg.tax_percent) / 100
+            try:
+                percent = Decimal(self.cfg.tax_percent)
+                if not 0 <= percent < 100:
+                    raise InvalidOperation
+                return percent / 100
+            except InvalidOperation:  # not a number, or NaN in the comparison
+                self.warn_once("tax", f"CHARGE_COSTS_TAX_PERCENT must be a number such as 8.25, not "
+                                      f"{self.cfg.tax_percent!r}; using the rate on your newest receipt instead")
         rows = db.query(self.conn, "SELECT tax_rate FROM charge_costs.bills WHERE tax_rate IS NOT NULL "
                                    "ORDER BY started_at DESC LIMIT 1")
         return rows[0]["tax_rate"] if rows else Decimal(0)
@@ -251,9 +300,17 @@ class Engine:
                 if db.set_cost(self.conn, s, amount, "estimate", detail):
                     log.info("session %s: %s estimated, %s", s["id"], amount, detail)
             except NoPrice as e:
-                self.retry_at[s["id"]] = time.monotonic() + (RETRY_PAST if past else RETRY_PRICE)
-                if self.said.get(s["id"]) != str(e):
-                    self.said[s["id"]] = str(e)
-                    log.info("session %s at %s: no estimate, %s", s["id"], s["place"], e)
-                db.note_cost(self.conn, s["id"], None, "none", str(e))
+                self.no_estimate(s, past, str(e))
+            except psycopg2.Error:
+                raise  # the database: the whole pass is tried again
+            except Exception as e:
+                # One odd session must not stop the others.
+                self.no_estimate(s, past, f"unexpected problem ({type(e).__name__}: {e})")
             self.commit()
+
+    def no_estimate(self, s, past, reason):
+        self.retry_at[s["id"]] = time.monotonic() + (RETRY_PAST if past else RETRY_PRICE)
+        if self.said.get(s["id"]) != reason:
+            self.said[s["id"]] = reason
+            log.info("session %s at %s: no estimate, %s", s["id"], s["place"], reason)
+        db.note_cost(self.conn, s["id"], None, "none", reason)

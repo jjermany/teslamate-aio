@@ -134,7 +134,8 @@ listed in the "Charge Cost Sources" dashboard in Grafana.
 
 Each time the container starts, and every few minutes after that, it looks for
 all fast charging sessions without a cost and fills in what it can. Receipts
-and Tesla bills are read back to the oldest one missing (up to 2 years).
+and Tesla bills are read back to the oldest one missing (up to 2 years), once
+for each session; after that only the last 90 days are read.
 
 Back up the database before you turn this on. To see what it would do first,
 open the container's console and run `charge-costs run --dry-run`.

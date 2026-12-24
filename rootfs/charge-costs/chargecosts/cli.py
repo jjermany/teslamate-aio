@@ -37,8 +37,10 @@ def serve(cfg):
                 problem = str(e)
                 log.warning("%s; trying again", problem.strip())
             if engine:
+                # Only the database connection is replaced. The engine knows
+                # when Tesla, the mailbox and each price were last asked, so
+                # an error that lasts does not make it ask them more often.
                 engine.close()
-                engine = None
             time.sleep(15)
             continue
         time.sleep(cfg.interval)
