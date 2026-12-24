@@ -63,7 +63,7 @@ def changed(**values):
 def test_layout_table_with_the_value_in_the_next_cell():
     r = read(email(html=table(TABLE)))
     assert (r.started_at, r.ended_at, r.kwh, r.total) == (START, END, Decimal("20.5"), Decimal("8.88"))
-    assert (r.network, r.station, r.external_id) == ("voltco.example", "Anytown Plaza", "VC-1001")
+    assert (r.network, r.station) == ("voltco.example", "Anytown Plaza")
     assert r.general and not r.date_only and r.currency is None and r.tax_rate is None
 
 
@@ -107,6 +107,16 @@ def test_time_zone_named_on_the_receipt():
     assert (r.started_at, r.ended_at) == (START, END)
 
 
+def test_name_of_the_bill():
+    same, again = read(email(html=table(TABLE))), read(email(html=table(list(reversed(TABLE)))))
+    assert same.external_id == again.external_id and "VC-1001" not in same.external_id
+    # a network that repeats its receipt numbers: two sessions are still two bills
+    later = [(label, value.replace("7:", "9:")) if "Session" in label else (label, value) for label, value in TABLE]
+    assert read(email(html=table(later))).external_id != same.external_id
+    # a text that is no number does not hide the one that is
+    assert read(email(html=table([("Receipt number", "see below")] + TABLE))).external_id == same.external_id
+
+
 def test_date_and_time_under_two_labels():
     r = read(email(html=table([("Start date", "Nov 30, 2026"), ("Start time", "7:30 PM"), ("End date", "Nov 30, 2026"),
                                ("End time", "7:52 PM"), ("Energy", "20.5 kWh"), ("Total", "$8.20")])))
@@ -137,8 +147,8 @@ def test_two_different_values_for_one_field_are_refused():
     assert refused(email(html=table(TABLE + [("Start time", "Nov 30, 2026 9:10 PM")]))) == \
         "it has more than one start time"
     assert refused(email(html=table(TABLE + [("Total energy", "11 kWh")]))) == "it has more than one energy in kWh"
-    # a second number, such as an order number, is no second value: it only names the receipt
-    assert read(email(html=table(TABLE + [("Order number", "ORD-77")]))).external_id == "VC-1001"
+    # a second number, such as an order number, is no second value
+    assert read(email(html=table(TABLE + [("Order number", "ORD-77")]))).total == Decimal("8.88")
     assert read(email(html=table(TABLE + [("Amount paid", "$8.88")]))).total == Decimal("8.88")  # the same twice
 
 

@@ -341,11 +341,16 @@ class Engine:
                 # The receipt only prints a day: every session that started on it.
                 when = "on that day"
                 that_day = (str(self.cfg.tz), bill["started_at"].astimezone(self.cfg.tz).date())
-                # A session that is still charging may be the one: wait for it.
+                # A fast charge at another network that is still going on may
+                # be the one: wait for it.
                 if db.query(self.conn, """
                         SELECT 1 FROM charging_processes cp WHERE cp.end_date IS NULL
-                        AND (cp.start_date AT TIME ZONE 'UTC' AT TIME ZONE %s)::date = %s LIMIT 1""", that_day):
-                    return undecided("a session on that day has not ended yet")
+                        AND (cp.start_date AT TIME ZONE 'UTC' AT TIME ZONE %s)::date = %s
+                        AND EXISTS (SELECT 1 FROM charges x
+                                    WHERE x.charging_process_id = cp.id AND x.fast_charger_present AND NOT COALESCE(
+                                        x.fast_charger_type LIKE 'Tesla%%' OR x.fast_charger_brand = 'Tesla', false))
+                        LIMIT 1""", that_day):
+                    return undecided("a fast charge on that day has not ended yet")
                 near = db.sessions(self.conn, """
                     (cp.start_date AT TIME ZONE 'UTC' AT TIME ZONE %s)::date = %s
                     AND NOT EXISTS (SELECT 1 FROM charge_costs.bills b WHERE b.charging_process_id = cp.id)""",

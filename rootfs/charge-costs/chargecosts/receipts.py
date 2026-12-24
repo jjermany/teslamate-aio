@@ -516,9 +516,9 @@ def parse_general(message, sent, home):
 
     domain = sender_domain(message["From"]) or "unknown sender"
     station = f.first("station")
-    # Only names the bill. A receipt may print several numbers (transaction, order): the first one.
-    number = f.first("id")
-    number = number if number and re.fullmatch(r"[\w#./-]{3,64}", number) else None
+    # A receipt may print several numbers (transaction, order), and a number
+    # may not be unique. They only help to name the bill.
+    numbers = sorted({text.strip() for _, text in f.texts("id") if re.fullmatch(r"[\w#./-]{3,64}", text.strip())})
     date_only = start_time is None
     ended = None
     if date_only:
@@ -540,6 +540,8 @@ def parse_general(message, sent, home):
             started, ended = to_utc(begin, finish, sent, home)
         else:
             started = begin.replace(tzinfo=home).astimezone(timezone.utc)
-    number = number or hashlib.sha256(f"{started.isoformat()} {total} {kwh}".encode()).hexdigest()[:16]
+    # The same receipt always gets the same name, and two sessions never share
+    # one, even if a network repeats its receipt numbers.
+    number = hashlib.sha256(f"{numbers} {started.isoformat()} {total} {kwh}".encode()).hexdigest()[:16]
     return Receipt(domain, number, station, started, ended, kwh, total, None, currency,
                    general=True, date_only=date_only)

@@ -775,12 +775,21 @@ def test_receipt_with_only_a_date_waits_for_a_session_that_is_still_charging(wor
     ended, charging = world.session(start), world.session(start)
     world.sql("UPDATE charging_processes SET end_date = NULL WHERE id = %s", charging)
     assert offer(world, voltco(start, when=on_the_day(start))) == (
-        "pending", "a session on that day has not ended yet")
+        "pending", "a fast charge on that day has not ended yet")
     assert world.cost(ended) is None
     world.sql("UPDATE charging_processes SET end_date = start_date + interval '22 minutes', charge_energy_added = 40 "
               "WHERE id = %s", charging)
     run()
     assert (world.cost(ended), world.cost(charging)) == (8.2, None)
+
+
+def test_receipt_with_only_a_date_does_not_wait_for_other_charging(world, imap):
+    start = NOW - timedelta(hours=2)
+    ended = world.session(start)
+    for other in (world.session(start, dc=False), world.session(start, tesla=True)):  # at home, at a Supercharger
+        world.sql("UPDATE charging_processes SET end_date = NULL WHERE id = %s", other)
+    assert offer(world, voltco(start, when=on_the_day(start)))[0] == "matched"
+    assert world.cost(ended) == 8.2
 
 
 def test_emails_from_tesla_are_not_read(world, imap):
