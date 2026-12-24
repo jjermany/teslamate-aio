@@ -1,4 +1,6 @@
 import json
+import pathlib
+import ssl
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from email.message import EmailMessage
@@ -53,10 +55,10 @@ def ionna(start, zone=CENTRAL):
 
 
 class FakeImap:
-    box, commands = [], []
+    box, commands, validity = [], [], b"1"
 
-    def __init__(self, host, timeout=None):
-        pass
+    def __init__(self, host, ssl_context=None, timeout=None):
+        FakeImap.context = ssl_context
 
     def login(self, user, password):
         self.commands.append(("login", password))
@@ -67,6 +69,9 @@ class FakeImap:
 
     def logout(self):
         pass
+
+    def response(self, code):
+        return code, [self.validity]
 
     def uid(self, command, *args):
         self.commands.append((command, *args))
@@ -84,7 +89,7 @@ def imap(monkeypatch):
     monkeypatch.setenv("RECEIPT_IMAP_USER", "me@example.com")
     monkeypatch.setenv("RECEIPT_IMAP_PASSWORD", "abcd efgh")
     monkeypatch.setattr(mailbox.imaplib, "IMAP4_SSL", FakeImap)
-    FakeImap.box, FakeImap.commands = [], []
+    FakeImap.box, FakeImap.commands, FakeImap.validity = [], [], b"1"
     return FakeImap
 
 
@@ -445,13 +450,17 @@ def test_tesla_is_asked_sparingly(signed_in):
     e = Engine(Config())
     for _ in range(3):
         run(engine=e)
+    assert sum(c["path"] == path for c in w.web.calls) == 0  # no Supercharger session is waiting
+    w.session(tesla=True)
+    for _ in range(3):
+        run(engine=e)
     assert sum(c["path"] == path for c in w.web.calls) == 1
     e.last_tesla -= 3700
     run(engine=e)
-    assert sum(c["path"] == path for c in w.web.calls) == 1  # nothing waiting
-    w.session(tesla=True)
+    assert sum(c["path"] == path for c in w.web.calls) == 1  # the database remembers the last search too
+    w.sql("UPDATE charge_costs.searches SET searched_at = searched_at - interval '61 minutes'")
     run(engine=e)
-    assert sum(c["path"] == path for c in w.web.calls) == 2
+    assert sum(c["path"] == path for c in w.web.calls) == 2  # still waiting an hour later
     e.close()
 
 
@@ -477,35 +486,259 @@ def test_tesla_problem_does_not_stop_the_rest(signed_in):
     assert signed_in.cost(sid) == 7.92
 
 
-def test_old_session_without_a_cost_is_searched_for_once(signed_in, imap):
-    """It must not keep the mailbox and Tesla searches at 2 years for good."""
-    w, path = signed_in, "/api/1/dx/charging/history"
-    w.web.routes[path] = {"data": []}
-    w.session(NOW - timedelta(days=400), tesla=True)  # nothing will ever price this one
-    days_back = lambda: [(NOW.date() - datetime.strptime(c[2].split()[1], "%d-%b-%Y").date()).days
-                         for c in imap.commands if c[0] == "SEARCH"]
-    asked = lambda: [c["query"]["startTime"] for c in w.web.calls if c["path"] == path]
-    cut = lambda days: (NOW - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+# -- only bills that are still needed are looked for --------------------------
+
+HISTORY = "/api/1/dx/charging/history"
+imap_day = lambda t: f"{t.day}-{mailbox.MONTHS[t.month - 1]}-{t.year}"
+searched_from = lambda imap: {c[2].split()[1] for c in imap.commands if c[0] == "SEARCH"}
+mail_from = lambda start: imap_day(start - timedelta(days=1))  # where the search for a session starts
+
+
+def test_nothing_needs_a_bill_no_mailbox_or_tesla_request(signed_in, imap):
+    w = signed_in
+    w.web.routes[HISTORY] = {"data": []}
+    w.session(cost=4)  # typed in by hand
+    w.session(NOW - timedelta(hours=9), cost=4, tesla=True)
+    w.session(NOW - timedelta(hours=12), dc=False)  # not a fast charge
+    w.session(NOW - timedelta(hours=15), dc=False, tesla=True)
+    run()
+    assert imap.commands == [] and w.web.calls == []
+    # a matched bill ends the search as well
+    billed = w.session(NOW - timedelta(days=2))
+    imap.box = [walmart(NOW - timedelta(days=2))]
+    run()
+    assert w.cost(billed) == 9.74
+    imap.commands.clear()
+    run()
+    assert imap.commands == [] and w.web.calls == []
+    assert cli.main(["run"]) == 0  # also when it is started by hand
+    assert imap.commands == [] and w.web.calls == []
+
+
+def test_estimated_and_geofence_costs_still_need_a_bill(world, imap):
+    feed(world)
+    g = world.sql("INSERT INTO geofences (name, cost_per_unit) VALUES ('W', 0.5) RETURNING id")[0][0]
+    estimated = world.session()
+    run()
+    assert world.source(estimated) == "estimate"
+    world.session(NOW - timedelta(days=9), kwh=18, cost=9.00, geofence=g)
+    world.session(NOW - timedelta(days=20), cost=4)  # typed in by hand: not this one
+    imap.commands.clear()
+    run()
+    assert searched_from(imap) == {mail_from(NOW - timedelta(hours=2)), mail_from(NOW - timedelta(days=9))}
+
+
+def test_mailbox_is_searched_only_around_sessions(world, imap):
+    for days in (30, 29, 10):
+        world.session(NOW - timedelta(days=days))
+    world.session(NOW - timedelta(days=20), tesla=True)  # Superchargers send no receipt
+    world.session(NOW - timedelta(days=50), cost=4)  # typed in by hand
+    run()
+    last = lambda start: imap_day(start + timedelta(minutes=22) + timedelta(days=3 + 1))  # BEFORE leaves its day out
+    spans = list(dict.fromkeys(" ".join(c[2].split()[:4]) for c in imap.commands if c[0] == "SEARCH"))
+    assert spans == [
+        # 1 day before to 3 days after; the two that overlap are one search
+        f"SINCE {mail_from(NOW - timedelta(days=30))} BEFORE {last(NOW - timedelta(days=29))}",
+        f"SINCE {mail_from(NOW - timedelta(days=10))} BEFORE {last(NOW - timedelta(days=10))}"]
+
+
+def test_merge_days():
+    from datetime import date
+    from chargecosts.engine import merge_days
+    d = lambda n: date(2026, 3, n)
+    assert merge_days([(d(10), d(14)), (d(1), d(5)), (d(3), d(7)), (d(8), d(9)), (d(20), d(24))]) == [
+        (d(1), d(14)), (d(20), d(24))]
+
+
+def test_emails_dealt_with_are_not_downloaded_again(world, imap):
+    promo = mail("x@uber.com", "Save on charging", "<p>hi</p>", NOW, "<4@x>")
+    imap.box = [promo, walmart(NOW - timedelta(hours=2))]
+    sid = world.session()
+    world.session(NOW - timedelta(hours=7))  # still needs a receipt, so the mailbox is read again
+    run()
+    assert world.cost(sid) == 9.74
+    assert sum(c[0] == "FETCH" for c in imap.commands) == 3  # two headers, one receipt
+    imap.commands.clear()
+    run()
+    assert searched_from(imap) and not [c for c in imap.commands if c[0] == "FETCH"]
+    # the server numbers its mail anew: every email is looked at again, none is read twice
+    imap.validity = b"2"
+    run()
+    assert [c[-1] for c in imap.commands if c[0] == "FETCH"] == [
+        "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID FROM SUBJECT DATE)])"] * 2
+    assert world.sql("SELECT count(*) FROM charge_costs.bills")[0][0] == 1
+
+
+def test_back_off_is_remembered_across_restarts(world, imap):
+    new, week, old = (NOW - timedelta(hours=2), NOW - timedelta(days=8), NOW - timedelta(days=40))
+    for start in (new, week, old):
+        world.session(start)
+
+    def restart_and_run():
+        imap.commands.clear()
+        run()  # a new engine, as after a restart
+        return searched_from(imap)
+    a_day_passes = lambda: world.sql("UPDATE charge_costs.searches SET searched_at = searched_at - interval '25 hours'")
+    # first enabled: every session is searched for once, also the old one
+    assert restart_and_run() == {mail_from(new), mail_from(week), mail_from(old)}
+    # the first 24 hours after a session: every pass
+    assert restart_and_run() == {mail_from(new)}
+    # up to 14 days: once a day. Older: not again.
+    a_day_passes()
+    assert restart_and_run() == {mail_from(new), mail_from(week)}
+    assert restart_and_run() == {mail_from(new)}
+    # after 14 days it stops, and the mailbox is not opened
+    world.sql("UPDATE charging_processes SET start_date = start_date - interval '15 days', "
+              "end_date = end_date - interval '15 days'")
+    a_day_passes()
+    assert restart_and_run() == set() and imap.commands == []
+
+
+def test_failed_search_does_not_count(world, imap, monkeypatch):
+    world.session(NOW - timedelta(days=40))
+    with monkeypatch.context() as m:
+        m.setattr(FakeImap, "login", lambda *a: (_ for _ in ()).throw(OSError("no")))
+        run()
+    assert world.sql("SELECT count(*) FROM charge_costs.searches")[0][0] == 0
+    run()
+    assert searched_from(imap) == {mail_from(NOW - timedelta(days=40))}
+    assert world.sql("SELECT count(*) FROM charge_costs.searches")[0][0] == 1
+
+
+def test_incomplete_mailbox_search_is_repeated(world, imap, monkeypatch):
+    """It only counts when every SEARCH was answered and every header and email was fetched."""
+    old = world.session(NOW - timedelta(days=40))  # past the back-off: searched for once
+    imap.box = [walmart(NOW - timedelta(days=40))]
+    working = FakeImap.uid
+    refused = lambda self, command, *args: ("NO", [b"busy"])
+    nothing = lambda self, command, *args: ("OK", [None])
+    for fails, answer in (
+            (lambda command, args: command == "SEARCH" and "ionna" in args[1], refused),
+            (lambda command, args: command == "SEARCH", refused),
+            (lambda command, args: command == "FETCH" and "HEADER" in args[1], nothing),
+            (lambda command, args: command == "FETCH" and "HEADER" in args[1], refused),
+            (lambda command, args: args[-1] == "(BODY.PEEK[])", nothing)):
+        with monkeypatch.context() as m:
+            m.setattr(FakeImap, "uid", lambda self, command, *args: (
+                answer if fails(command, args) else working)(self, command, *args))
+            world.sql("UPDATE charging_processes SET cost = NULL")
+            world.sql("DELETE FROM charge_costs.bills")
+            world.sql("DELETE FROM charge_costs.mail_seen")
+            world.sql("DELETE FROM charge_costs.mail_uids")
+            run()
+        assert world.sql("SELECT count(*) FROM charge_costs.searches")[0][0] == 0
+    imap.commands.clear()
+    run()  # so it is searched for again, on the next pass
+    assert world.cost(old) == 9.74 and searched_from(imap) == {mail_from(NOW - timedelta(days=40))}
+    assert world.sql("SELECT count(*) FROM charge_costs.searches")[0][0] == 1
+
+
+def test_mail_server_certificate_is_verified(world, imap):
+    world.session()
+    run()
+    assert imap.context.verify_mode == ssl.CERT_REQUIRED and imap.context.check_hostname
+    # and the image has the certificate authorities to verify it against
+    assert pathlib.Path("/etc/ssl/certs/ca-certificates.crt").stat().st_size > 100000
+
+
+def test_run_by_hand_ignores_the_back_off(world, imap):
+    old = world.session(NOW - timedelta(days=40))
+    run()  # searched for once; nothing there yet
+    imap.box = [walmart(NOW - timedelta(days=40))]
+    imap.commands.clear()
+    run()
+    assert world.cost(old) is None and imap.commands == []
+    assert cli.main(["run", "--dry-run"]) == 0
+    assert world.cost(old) is None and searched_from(imap)
+    assert cli.main(["run"]) == 0
+    assert world.cost(old) == 9.74
+
+
+def test_bill_for_a_hand_typed_cost_is_kept_aside(world, imap):
+    """Such a session is not searched for. A bill that turns up anyway does not replace the cost."""
+    sid = world.session(cost=1.23)
+    e = Engine(Config())
+    e.add_receipt(walmart(NOW - timedelta(hours=2)))
+    e.commit()
+    run(engine=e)
+    e.close()
+    assert world.cost(sid) == 1.23 and imap.commands == []
+    assert world.sql("SELECT status FROM charge_costs.bills")[0][0] == "kept_manual"
+
+
+def test_tesla_is_asked_only_for_cars_and_days_that_need_it(signed_in):
+    w, other = signed_in, "5YJ3E1EA0LF000002"
+    w.web.routes[HISTORY] = {"data": []}
+    w.session(NOW - timedelta(days=5), tesla=True)
+    w.session(NOW - timedelta(days=2), tesla=True)
+    w.session(NOW - timedelta(days=30), tesla=True, cost=3)  # typed in by hand
+    w.session(NOW - timedelta(days=9), vin=other)  # not at a Supercharger
+    w.session(NOW - timedelta(days=9, hours=3), tesla=True, cost=3, vin=other)
+    run()
+    asked = [(c["query"]["vin"], c["query"]["startTime"]) for c in w.web.calls if c["path"] == HISTORY]
+    # one car, from a day before its oldest session that needs a bill
+    assert asked == [(VIN, (NOW - timedelta(days=6)).strftime("%Y-%m-%dT%H:%M:%SZ"))]
+
+
+def test_tesla_back_off_is_remembered_across_restarts(signed_in):
+    w = signed_in
+    w.web.routes[HISTORY] = {"data": []}
+    w.session(NOW - timedelta(days=3), tesla=True)
+    asked = lambda: sum(c["path"] == HISTORY for c in w.web.calls)
+    run()
+    run()  # restarted: not asked again the same day
+    assert asked() == 1
+    w.sql("UPDATE charge_costs.searches SET searched_at = searched_at - interval '25 hours'")
+    run()
+    assert asked() == 2
+    w.sql("UPDATE charging_processes SET start_date = start_date - interval '15 days', "
+          "end_date = end_date - interval '15 days'")
+    w.sql("UPDATE charge_costs.searches SET searched_at = searched_at - interval '25 hours'")
+    run()
+    assert asked() == 2  # after 14 days it stops
+    assert cli.main(["run"]) == 0
+    assert asked() == 3  # unless it is started by hand
+
+
+def test_late_fees_are_checked_daily_for_a_week(signed_in):
+    w, start = signed_in, NOW - timedelta(hours=2)
+    w.web.routes[HISTORY] = {"data": [bill(start)]}
+    sid = w.session(start, kwh=18.5, tesla=True)
+    asked = lambda: sum(c["path"] == HISTORY for c in w.web.calls)
     e = Engine(Config())
     run(engine=e)
-    assert days_back()[0] >= 400 and asked()[0] <= cut(400)
-    e.last_mail = e.last_tesla = None  # the next time each is due
+    assert (w.cost(sid), asked()) == (6.5, 1)
+    fee = dict(feeType="CONGESTION", currencyCode="USD", pricingType="PAYMENT", uom="min", totalDue=4)
+    w.web.routes[HISTORY] = {"data": [bill(start, extra=[fee])]}
+    e.last_tesla -= 3700
     run(engine=e)
-    assert days_back()[-1] <= 91 and asked()[1] >= cut(91)
-    # a session that turns up later is searched for, once
-    w.session(NOW - timedelta(days=300))
-    e.last_mail = e.last_tesla = None
+    assert (w.cost(sid), asked()) == (6.5, 1)  # it has its bill: not every hour
+    e.last_tesla -= 3700
+    e.last_late_fees -= 86400
     run(engine=e)
-    assert days_back()[-1] >= 300 and asked()[2] <= cut(300)
-    e.last_mail = e.last_tesla = None
+    assert (w.cost(sid), asked()) == (10.5, 2)  # a day later
+    w.sql("UPDATE charging_processes SET start_date = start_date - interval '8 days', "
+          "end_date = end_date - interval '8 days'")
+    e.last_tesla -= 3700
+    e.last_late_fees -= 86400
     run(engine=e)
-    assert days_back()[-1] <= 91 and asked()[3] >= cut(91) and len(asked()) == 4
+    assert asked() == 2  # after a week it stops
     e.close()
+
+
+def test_tesla_failure_is_tried_again_and_does_not_stop_the_rest(signed_in):
+    w = signed_in
+    feed(w)
+    w.session(NOW - timedelta(hours=5), tesla=True)
+    sid = w.session()
+    run()  # the history route is missing: HTTP 404
+    assert w.cost(sid) == 7.92
+    assert w.sql("SELECT count(*) FROM charge_costs.searches WHERE service = 'tesla'")[0][0] == 0
 
 
 def test_lasting_error_keeps_the_retry_limits(signed_in, imap, monkeypatch):
     """serve() tries again every 15 seconds; Tesla, the mailbox and prices are not asked each time."""
-    w, path = signed_in, "/api/1/dx/charging/history"
+    w, path = signed_in, HISTORY
     monkeypatch.setenv("CHARGE_COSTS_ENABLED", "true")
     w.web.routes[path] = {"data": []}
     w.session(tesla=True)  # waits for Tesla's bill

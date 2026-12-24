@@ -133,9 +133,28 @@ minutes, with a matching amount of energy. Anything doubtful is left alone and
 listed in the "Charge Cost Sources" dashboard in Grafana.
 
 Each time the container starts, and every few minutes after that, it looks for
-all fast charging sessions without a cost and fills in what it can. Receipts
-and Tesla bills are read back to the oldest one missing (up to 2 years), once
-for each session; after that only the last 90 days are read.
+all fast charging sessions without a cost and fills in what it can.
+
+Bills are only looked for while a session still needs one: a finished fast
+charge with no matched bill and no cost entered by hand. A missing cost, an
+estimate and a geofence price all count as needing one. When no session needs
+a bill, the mailbox is not opened and Tesla is not asked.
+
+- **Mailbox:** searched only from 1 day before to 3 days after each such
+  session at another network, and an email that was dealt with is not
+  downloaded again.
+- **Tesla:** asked only for cars with a Supercharger session that needs a
+  bill, and only as far back as the oldest one. A session that has its bill is
+  checked again once a day (and after a restart) for 7 days, because Tesla
+  adds idle and congestion fees later.
+- **How often:** for the first 24 hours after a session at the normal pace
+  (the mailbox every few minutes, Tesla hourly), then once a day until 14 days
+  after it, then not at all. Sessions that were already older when you turned
+  the add-on on are searched for once, up to 2 years back. This is remembered
+  in the database, so a restart does not start over. A search that failed or
+  was incomplete does not count and is repeated.
+- **To try again now:** `charge-costs run` in the container's console searches
+  for every bill that is still needed, whatever its age.
 
 Back up the database before you turn this on. To see what it would do first,
 open the container's console and run `charge-costs run --dry-run`.
@@ -161,7 +180,8 @@ older than 3 days get the price of the day they happened, if the feed has it
 Supported: **Walmart** and **IONNA**. Receipts from other networks are named
 in the container log, so a parser can be added.
 
-The add-on reads a mailbox over IMAP. It never marks, moves or deletes mail.
+The add-on reads a mailbox over IMAP. It never marks, moves or deletes mail,
+and it only connects to a server whose certificate is valid.
 An IMAP password opens the whole mailbox, so use a separate one:
 
 1. Create a new mailbox, for example a second Gmail account.
@@ -173,7 +193,9 @@ An IMAP password opens the whole mailbox, so use a separate one:
    `charge-costs mail-test` in the container's console.
 
 Gmail does not forward old mail. For an old receipt use "Download message" in
-Gmail and `charge-costs import-receipt <file>`.
+Gmail and `charge-costs import-receipt <file>`. If you forward a receipt
+yourself more than 3 days after the session, import it the same way: the
+mailbox is searched by the day an email arrived.
 
 ### Supercharger bills
 
@@ -193,16 +215,17 @@ These come from Tesla's Fleet API, which needs your own (free to create) app:
    `charge-costs tesla-login`.
 
 The sign-in is stored in the database, encrypted with `ENCRYPTION_KEY`. Tesla
-is asked once a day, and hourly while a recent Supercharger session has no bill.
+is asked at most once an hour, and only as described under "Charging costs".
 
 ### Commands
 
 Run these in the container's console: `charge-costs status` (where each cost
-came from), `run`, `run --dry-run`, `mail-test`, `import-receipt`.
+came from), `run` (also searches again for every bill that is still needed),
+`run --dry-run`, `mail-test`, `import-receipt`.
 
 Less common variables: `CHARGE_COSTS_INTERVAL` (seconds between checks,
-default 180), `CHARGE_COSTS_LOOKBACK_DAYS` (90, how far back bills are
-read even when nothing is missing),
+default 180), `CHARGE_COSTS_LOOKBACK_DAYS` (90, how far back `mail-test`
+lists receipts),
 `CHARGE_COSTS_ESTIMATE_DAYS` (3), `CHARGE_COSTS_CURRENCY` (USD).
 
 To run the tests: `python3 -m pytest tests` (needs PostgreSQL, psycopg2 and

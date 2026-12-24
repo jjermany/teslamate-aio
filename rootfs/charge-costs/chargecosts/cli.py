@@ -48,7 +48,9 @@ def serve(cfg):
 
 def run_once(cfg, dry_run):
     from .engine import Engine
-    engine = Engine(cfg, dry_run)
+    # Typed in by the user: every bill that is still needed is searched for
+    # again now, whatever the back-off says.
+    engine = Engine(cfg, dry_run, by_hand=True)
     try:
         engine.run()
     finally:
@@ -95,15 +97,17 @@ def import_receipt(cfg, path):
 
 
 def mail_test(cfg):
+    from datetime import datetime, timedelta, timezone
     from . import receipts
     from .mailbox import Mailbox
     if not cfg.mail_enabled:
         raise RuntimeError("set RECEIPT_IMAP_USER and RECEIPT_IMAP_PASSWORD first")
     with Mailbox(cfg) as box:
-        found = list(box.candidates(cfg.lookback_days))
+        first = datetime.now(timezone.utc).date() - timedelta(days=cfg.lookback_days)
+        found = list(box.candidates([(first, None)]))
     print(f"Signed in to {cfg.mail_host} as {cfg.mail_user}, folder {cfg.mail_folder}.")
     print(f"{len(found)} receipt(s) in the last {cfg.lookback_days} days:")
-    for _, h, _ in found:
+    for _, _, h, _ in found:
         ok = receipts.find_parser(h["From"], h["Subject"])
         print(f"  {h['Date']}  {h['From']}  {h['Subject']}{'' if ok else '  (no parser for this network yet)'}")
 
@@ -173,7 +177,7 @@ def main(argv=None):
     p = argparse.ArgumentParser(prog="charge-costs", description="Fills in TeslaMate charging costs.")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("serve", help="keep running (used by the container)")
-    r = sub.add_parser("run", help="run once now")
+    r = sub.add_parser("run", help="run once now, and search again for every bill that is still needed")
     r.add_argument("--dry-run", action="store_true", help="show what would change, save nothing")
     sub.add_parser("status", help="where each cost came from")
     sub.add_parser("mail-test", help="check the mailbox sign-in and list receipts")

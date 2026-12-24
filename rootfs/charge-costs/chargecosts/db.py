@@ -44,6 +44,21 @@ CREATE TABLE IF NOT EXISTS charge_costs.mail_seen (
     result text NOT NULL,
     seen_at timestamptz NOT NULL DEFAULT now()
 );
+-- When bills were last searched for, per session and service (mail | tesla),
+-- so that the back-off survives a restart.
+CREATE TABLE IF NOT EXISTS charge_costs.searches (
+    charging_process_id integer NOT NULL,
+    service text NOT NULL,
+    searched_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (charging_process_id, service)
+);
+-- Emails that need no second look, by IMAP UID; `mailbox` is a hash of the
+-- server, user, folder and UIDVALIDITY.
+CREATE TABLE IF NOT EXISTS charge_costs.mail_uids (
+    mailbox text NOT NULL,
+    uid bigint NOT NULL,
+    PRIMARY KEY (mailbox, uid)
+);
 -- Tesla sign-in, encrypted with ENCRYPTION_KEY (Grafana can read this database).
 CREATE TABLE IF NOT EXISTS charge_costs.secrets (
     name text PRIMARY KEY,

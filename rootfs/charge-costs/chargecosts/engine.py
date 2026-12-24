@@ -19,6 +19,22 @@ LOCK = 4823017
 RETRY_PRICE, RETRY_PAST = 1800, 86400  # seconds
 MAX_LOOKBACK = 730  # days
 START_TOLERANCE = timedelta(minutes=10)
+HOUR, DAY = timedelta(hours=1), timedelta(days=1)
+BACK_OFF_ENDS = 14 * DAY  # after a session; later it is searched for only once
+LATE_FEES = 7  # days after a session in which Tesla can still add fees
+MAIL_BEFORE, MAIL_AFTER = 1 * DAY, 3 * DAY  # a receipt arrives in this time around its session
+TESLA_MARGIN = DAY
+
+
+def merge_days(ranges):
+    """Joins (first day, last day) ranges that overlap or touch, oldest first."""
+    merged = []
+    for first, last in sorted(ranges):
+        if merged and first <= merged[-1][1] + DAY:
+            merged[-1][1] = max(merged[-1][1], last)
+        else:
+            merged.append([first, last])
+    return [tuple(r) for r in merged]
 
 
 def kwh_fits(bill, session):
@@ -29,15 +45,14 @@ def kwh_fits(bill, session):
 
 
 class Engine:
-    def __init__(self, cfg, dry_run=False):
-        self.cfg, self.dry_run = cfg, dry_run
+    def __init__(self, cfg, dry_run=False, by_hand=False):
+        """`by_hand`: started by the user, who wants every search tried again now."""
+        self.cfg, self.dry_run, self.by_hand = cfg, dry_run, by_hand
         self.conn = db.connect(cfg)
         self.prices = Prices(cfg)
         # When each service was last asked. serve() keeps the engine after an
         # error, so that a lasting problem cannot make it ask more often.
-        self.last_mail = self.last_tesla = None
-        # Sessions without a cost that each service was already searched for.
-        self.mail_searched, self.tesla_searched = set(), set()
+        self.last_mail = self.last_tesla = self.last_late_fees = None
         self.said = {}
         self.retry_at = {}
 
@@ -76,22 +91,46 @@ class Engine:
         if self.dry_run:
             log.info("dry run: nothing was saved")
 
-    def lookback(self, searched):
-        """How many days back to read bills, and the sessions that covers.
+    # -- which bills are still needed -------------------------------------
 
-        Far enough for the oldest fast charge without a cost, but only once
-        per session: one that `searched` holds was looked for before, and a
-        session that never gets a cost must not keep the search at 2 years.
-        A bill that arrives later is new, so the usual days cover it.
+    def wanted(self, service, pace):
+        """Fast charges that need a bill from `service` (mail or tesla) and are due for a search.
+
+        A session needs a bill when none is matched to it and its cost was
+        not typed in by hand: no cost, an estimate and a geofence price all
+        count. The mailbox is searched for other networks, Tesla for
+        Superchargers.
+
+        Back-off, by the time since the session ended: the first day at the
+        usual `pace`, then once a day for two weeks, after that only if it
+        was never searched for (older sessions, once, when the add-on is
+        first turned on). charge_costs.searches remembers the last search,
+        so a restart changes nothing. A run started by hand tries them all.
         """
-        rows = db.query(self.conn, """
-            SELECT cp.id, extract(day FROM (now() AT TIME ZONE 'UTC') - cp.start_date)::int + 2 AS days
-            FROM charging_processes cp
-            WHERE cp.cost IS NULL AND cp.end_date IS NOT NULL
-              AND EXISTS (SELECT 1 FROM charges x WHERE x.charging_process_id = cp.id AND x.fast_charger_present)
-            """)
-        days = [min(r["days"], MAX_LOOKBACK) for r in rows if r["id"] not in searched]
-        return max([self.cfg.lookback_days, *days]), {r["id"] for r in rows}
+        sessions = db.sessions(self.conn, """
+            ch.dc AND ch.tesla = %s
+            AND cp.end_date > (now() AT TIME ZONE 'UTC') - make_interval(days => %s)
+            AND NOT EXISTS (SELECT 1 FROM charge_costs.bills b WHERE b.charging_process_id = cp.id)""",
+                               (service == "tesla", MAX_LOOKBACK))
+        searched = {r["charging_process_id"]: r["searched_at"] for r in db.query(
+            self.conn, "SELECT charging_process_id, searched_at FROM charge_costs.searches WHERE service = %s",
+            (service,))}
+        now = datetime.now(timezone.utc)
+
+        def due(s):
+            last, age = searched.get(s["id"]), now - s["ended_at"]
+            if self.by_hand or last is None:
+                return True
+            if age <= DAY:
+                return now - last >= pace
+            return age <= BACK_OFF_ENDS and now - last >= DAY
+        return [s for s in sessions if db.owner(s) != "user" and due(s)]
+
+    def searched(self, sessions, service):
+        for s in sessions:
+            db.query(self.conn, """
+                INSERT INTO charge_costs.searches (charging_process_id, service) VALUES (%s, %s)
+                ON CONFLICT (charging_process_id, service) DO UPDATE SET searched_at = now()""", (s["id"], service))
 
     # -- collecting -------------------------------------------------------
 
@@ -102,18 +141,40 @@ class Engine:
         # early after an error.
         if self.last_mail is not None and time.monotonic() - self.last_mail < self.cfg.interval:
             return
+        sessions = self.wanted("mail", timedelta(0))
+        if not sessions:
+            return  # nothing needs a receipt: the mailbox is not opened
+        utc_day = lambda t: t.astimezone(timezone.utc).date()
+        days = merge_days((utc_day(s["started_at"] - MAIL_BEFORE), utc_day(s["ended_at"] + MAIL_AFTER))
+                          for s in sessions)
         self.last_mail = time.monotonic()
         try:
-            days, missing = self.lookback(self.mail_searched)
             complete = True
             with Mailbox(self.cfg) as box:
-                for key, headers, load in box.candidates(days):
+                # Emails that were dealt with are skipped without a download.
+                done = [] if box.name is None else [str(r["uid"]) for r in db.query(
+                    self.conn, "SELECT uid FROM charge_costs.mail_uids WHERE mailbox = %s", (box.name,))]
+                new = []
+                for uid, key, headers, load in box.candidates(days, set(done)):
                     if db.query(self.conn, "SELECT 1 FROM charge_costs.mail_seen WHERE message_key = %s", (key,)):
+                        new.append(uid)
                         continue
-                    complete &= self.read_receipt(key, headers, load)
+                    if self.read_receipt(key, headers, load):
+                        new.append(uid)
+                    else:
+                        complete = False
                     self.commit()
+                if box.name is not None:
+                    for uid in new + box.not_receipts:
+                        db.query(self.conn, "INSERT INTO charge_costs.mail_uids (mailbox, uid) VALUES (%s, %s) "
+                                            "ON CONFLICT DO NOTHING", (box.name, int(uid)))
+                complete = complete and box.complete
+            # Only a search in which every query was answered and every email
+            # was fetched counts. Otherwise the same sessions are due again
+            # on the next pass.
             if complete:
-                self.mail_searched = missing
+                self.searched(sessions, "mail")
+            self.commit()
             self.said.pop("receipts", None)
         except Exception as e:
             self.recover()
@@ -175,28 +236,37 @@ class Engine:
     def collect_tesla(self):
         if not self.cfg.tesla_enabled:
             return
-        now = datetime.now(timezone.utc)
-        # Each request is metered by Tesla: ask hourly while a recent
-        # Supercharger session has no bill, otherwise once a day (late fees).
-        since_last = float("inf") if self.last_tesla is None else time.monotonic() - self.last_tesla
-        waiting = db.query(self.conn, """
-            SELECT 1 FROM charging_processes cp
-            WHERE cp.end_date > (now() AT TIME ZONE 'UTC') - interval '7 days'
-              AND EXISTS (SELECT 1 FROM charges x WHERE x.charging_process_id = cp.id AND x.fast_charger_present
-                          AND (x.fast_charger_type LIKE 'Tesla%' OR x.fast_charger_brand = 'Tesla'))
-              AND NOT EXISTS (SELECT 1 FROM charge_costs.bills b WHERE b.charging_process_id = cp.id)
-            LIMIT 1""")
-        if since_last < (3600 if waiting else 86400):
+        # Each request is metered by Tesla: never more than once an hour,
+        # also when the last one failed.
+        if self.last_tesla is not None and time.monotonic() - self.last_tesla < 3600:
             return
+        sessions = self.wanted("tesla", HOUR)
+        # Tesla adds idle and congestion fees later: sessions that have their
+        # bill are checked once a day (and after a restart) for a week.
+        late_fees = self.last_late_fees is None or time.monotonic() - self.last_late_fees >= 86400
+        billed = db.sessions(self.conn, f"""
+            ch.tesla AND cp.end_date > (now() AT TIME ZONE 'UTC') - interval '{LATE_FEES} days'
+            AND EXISTS (SELECT 1 FROM charge_costs.bills b
+                        WHERE b.charging_process_id = cp.id AND b.source = 'tesla')""") if late_fees else []
+        # Only cars that need it, and only as far back as their oldest session.
+        since = {}
+        for s in sessions + billed:
+            if s["vin"]:
+                since[s["vin"]] = min(since.get(s["vin"], s["started_at"]), s["started_at"])
+        if not since:
+            if late_fees:
+                self.last_late_fees = time.monotonic()
+            return  # nothing to ask Tesla for
         self.last_tesla = time.monotonic()
         try:
             tesla = Tesla(self.cfg, db.Secrets(self.cfg))
-            days, missing = self.lookback(self.tesla_searched)
-            for car in db.query(self.conn, "SELECT vin FROM cars WHERE vin IS NOT NULL"):
-                for bill in tesla.history(car["vin"], now - timedelta(days=days)):
+            for vin, start in since.items():
+                for bill in tesla.history(vin, start - TESLA_MARGIN):
                     self.add_bill(bill)
+            self.searched(sessions, "tesla")
             self.commit()
-            self.tesla_searched = missing
+            if late_fees:
+                self.last_late_fees = time.monotonic()
             self.said.pop("tesla", None)
         except NotSignedIn as e:
             self.last_tesla = None  # try again as soon as the user signs in
