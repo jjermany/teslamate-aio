@@ -1,8 +1,9 @@
 """Turns charging receipt emails into bills.
 
-Walmart and IONNA have their own parser. Any other sender goes through the
-general parser, which reads labelled fields. Its rule is to never guess: a
-receipt with a missing, doubtful or contradictory value is not used.
+Walmart and IONNA have their own parser, which knows their wording and date
+format. Any other sender goes through the general parser. Both read labelled
+fields the same way, and the rule is to never guess: a receipt with a missing,
+doubtful or contradictory value is not used.
 """
 import hashlib
 import re
@@ -82,45 +83,6 @@ def has_pdf(message):
                for part in message.walk())
 
 
-def message_html(message):
-    for part in message.walk():
-        if part.get_content_type() == "text/html":
-            return part.get_content()
-    raise ReceiptError("the email has no HTML part")
-
-
-class Fields:
-    """Looks up the value printed after a label."""
-
-    def __init__(self, lines):
-        self.lines = lines
-
-    def after(self, label, required=True):
-        for i, line in enumerate(self.lines[:-1]):
-            if re.fullmatch(label, line, re.I):
-                return self.lines[i + 1]
-        if required:
-            raise ReceiptError(f"could not find '{label}'")
-
-    def number(self, label, required=True):
-        text = self.after(label, required)
-        if text is None:
-            return None
-        m = re.search(r"\d[\d,]*(?:\.\d+)?|\.\d+", text)
-        if not m:
-            raise ReceiptError(f"no number after '{label}': {text!r}")
-        return Decimal(m.group().replace(",", ""))
-
-
-def local_time(text, *formats):
-    for fmt in formats:
-        try:
-            return datetime.strptime(text.strip(), fmt)
-        except ValueError:
-            pass
-    raise ReceiptError(f"unknown time {text!r}")
-
-
 def to_utc(start, end, sent, home):
     """Receipts print station-local times without a zone.
 
@@ -151,38 +113,6 @@ def to_utc(start, end, sent, home):
 
 def _tax_rate(tax, subtotal):
     return (tax / subtotal).quantize(Decimal("0.00001")) if tax is not None and subtotal else None
-
-
-def parse_walmart(f, sent, home):
-    fmt = "%m/%d/%y %I:%M%p"
-    start = local_time(f.after("Start time"), fmt)
-    end = local_time(f.after("End time"), fmt)
-    receipt_no = f.after(r"Store location")
-    tc = next((line for line in f.lines if line.startswith("TC #")), None)
-    started, ended, others = to_utc(start, end, sent, home)
-    return Receipt("Walmart", tc or f"{receipt_no} {started.isoformat()}", receipt_no, started, ended,
-                   f.number("Total energy billed"), f.number("Total includes all discounts, taxes and fees"),
-                   _tax_rate(f.number("Tax", False), f.number("Subtotal", False)), other_starts=others)
-
-
-def parse_ionna(f, sent, home):
-    fmt = "%b %d, %Y, %I:%M:%S %p"
-    start = local_time(f.after("Start Time"), fmt)
-    end = local_time(f.after("End Time"), fmt)
-    started, ended, others = to_utc(start, end, sent, home)
-    return Receipt("IONNA", f.after("Transaction ID"), f.after("Location"), started, ended,
-                   f.number("Total Energy"), f.number("Total Cost"),
-                   _tax_rate(f.number(r"Tax \(.*%\)|Tax", False), f.number("Sale Amount", False)),
-                   f.after("Currency", False) or "USD", other_starts=others)
-
-
-# sender domain -> (subject, parser)
-PARSERS = {
-    "walmart.com": (r"charging session", parse_walmart),
-    "ionna.com": (r"charging session receipt", parse_ionna),
-}
-# Receipts from other networks are listed in the log so a parser can be added.
-LOOKS_LIKE_RECEIPT = r"charg\w*.*\b(receipt|summary|invoice)\b|\b(receipt|invoice)\b.*\bcharg"
 
 
 def sender_domain(sender):
@@ -231,7 +161,7 @@ def parse_message(message, home):
     except (TypeError, ValueError):
         raise ReceiptError("the email has no valid Date")
     if parser:
-        receipt = parser(Fields(html_lines(message_html(message))), sent, home)
+        receipt = parser(message_lines(message), sent, home)
     else:
         receipt = parse_general(message, sent, home)
     if receipt.ended_at is not None and receipt.ended_at < receipt.started_at:
@@ -243,7 +173,7 @@ def parse_message(message, home):
 
 # Raise this when a parser changes: emails that failed or were unsupported are
 # then read once more.
-PARSER_VERSION = 2
+PARSER_VERSION = 3
 
 CENTS = Decimal("0.05")  # "within a few cents"
 
@@ -272,8 +202,26 @@ LABELS = {
         transaction fee|start fee|congestion fee""",
     "discount": "discount|discounts|promo|promotion|promo discount|member discount|savings|credit applied|coupon",
 }
-LABELS = {field: [re.sub(r"\s+", " ", label).strip() for label in labels.split("|")]
-          for field, labels in LABELS.items()}
+
+
+def _labels(fields):
+    return {field: [re.sub(r"\s+", " ", label).strip() for label in labels.split("|")]
+            for field, labels in fields.items()}
+
+
+LABELS = _labels(LABELS)
+# The wording Walmart and IONNA use for a field where it says more than the
+# general labels do. It is tried first, so that a receipt as they send it
+# today reads as it always did; the general labels stand in when they reword.
+# Walmart prints the energy twice: the cost is for the energy billed.
+WALMART = _labels({
+    "total": """total includes all discounts, taxes and fees|total includes all discounts, taxes, and fees|
+        total including all discounts, taxes and fees|total with all discounts, taxes and fees""",
+    "kwh": "total energy billed|energy billed|billed energy|total kwh billed|kwh billed",
+    "station": "store location|store address|store",
+})
+IONNA = _labels({"total": "total cost", "kwh": "total energy", "station": "location", "id": "transaction id",
+                 "currency": "currency"})
 NAMES = {"total": "total", "subtotal": "subtotal", "tax": "tax", "price": "price per kWh", "kwh": "energy in kWh",
          "start": "start time", "end": "end time", "date": "date", "station": "location", "id": "receipt number"}
 
@@ -303,7 +251,7 @@ ZONES = {"utc": 0, "gmt": 0, "z": 0, "est": -5, "edt": -4, "cst": -6, "cdt": -5,
 
 
 def clean_label(text):
-    text = re.sub(r"\s+", " ", text).strip().lower()
+    text = re.sub(r"\s+", " ", text).strip().lower().rstrip(" :.-\u2013\u2014*")
     text = re.sub(r"\s*\([^()]*\)$", "", text)
     return text.rstrip(" :.-\u2013\u2014*").strip()
 
@@ -403,19 +351,21 @@ class Labelled:
     a colon, a dash or, for a figure, a space.
     """
 
-    def __init__(self, lines):
+    def __init__(self, lines, known=None):
+        """`known`: field -> labels, if not the general ones."""
         self.lines = lines
         self.labels = [clean_label(line) for line in lines]
+        self.known = LABELS if known is None else known
 
     def texts(self, field):
         """[(label, value text)] for every place the field is printed."""
-        found = []
+        found, labels = [], self.known.get(field, ())
         for i, (line, label) in enumerate(zip(self.lines, self.labels)):
-            if label in LABELS[field]:
+            if label in labels:
                 if i + 1 < len(self.lines):
                     found.append((label, self.lines[i + 1]))
                 continue
-            for known in sorted(LABELS[field], key=len, reverse=True):
+            for known in sorted(labels, key=len, reverse=True):
                 m = re.match(re.escape(known).replace(r"\ ", r"\s+") + r"\s*(?:\([^()]*\))?\s*(?:([:=\u2013\u2014-])\s*|\s+)"
                              r"(\S.*)$", line, re.I)
                 if m and (m[1] or re.match(r"[-(]?[$\u20ac\u00a3]?\s*\d", m[2])):
@@ -437,7 +387,7 @@ class Labelled:
             raise ReceiptError(f"it has more than one {NAMES[field]}")
         return values.pop() if values else None
 
-    def when(self, field):
+    def when(self, field, read=None):
         """The field's (date, time, zone), each None if not printed.
 
         The date and the time may stand under two labels, such as "Start
@@ -447,7 +397,7 @@ class Labelled:
         days, clocks = set(), set()
         for _, text in self.texts(field):
             try:
-                day, clock, zone = read_when(text)
+                day, clock, zone = (read or read_when)(text)
             except ValueError:
                 continue
             if day:
@@ -459,9 +409,14 @@ class Labelled:
         clock, zone = clocks.pop() if clocks else (None, None)
         return (days.pop() if days else None, clock, zone) if days or clock else None
 
-    def first(self, field):
+    def text(self, field):
         """For a field that only describes the receipt: the first value printed."""
-        return next((text.strip()[:80] for _, text in self.texts(field) if text.strip()), None)
+        return next((text.strip() for _, text in self.texts(field) if text.strip()), None)
+
+    def first(self, field):
+        """The same, cut short: an unknown sender may print anything there."""
+        text = self.text(field)
+        return text and text[:80]
 
     def has(self, labels):
         """Whether a line is, or starts with, one of these labels."""
@@ -481,8 +436,118 @@ class Labelled:
         return sum((values.pop() for values in by_label.values()), Decimal(0))
 
 
-def close(a, b):
-    return abs(a - b) <= CENTS
+def check_figures(f, total, kwh):
+    """The figures must agree with each other where the receipt prints them.
+
+    Returns the subtotal and the tax, each None if not printed, and the
+    currency named next to an amount, if any.
+    """
+    subtotal, tax, price = f.one("subtotal", read_money), f.one("tax", read_money), f.one("price", read_price)
+    fees, discounts = f.amounts("fee"), f.amounts("discount")
+    extras = {Decimal(0), fees, -discounts, fees - discounts}
+    close = lambda a, b, slack=0: abs(a - b) <= CENTS + slack
+    if subtotal is not None and tax is not None and not any(close(subtotal[0] + tax[0] + x, total[0]) for x in extras):
+        raise ReceiptError("subtotal and tax do not add up to the total")
+    if subtotal is not None and price is not None:
+        # A price is printed rounded: $0.45 is anything from 0.445 to 0.455.
+        rounding = kwh * Decimal(1).scaleb(price.as_tuple().exponent) / 2
+        if not any(close(kwh * price + x, subtotal[0], rounding) for x in extras):
+            raise ReceiptError("energy times price does not give the subtotal")
+    currencies = {c for c in (total[1], subtotal and subtotal[1], tax and tax[1]) if c}
+    if len(currencies) > 1:
+        raise ReceiptError("it has amounts in two currencies")
+    return subtotal and subtotal[0], tax and tax[0], currencies.pop() if currencies else None
+
+
+def session_times(start_day, start_time, zone, end, sent, home):
+    """(start, end or None, other possible starts) in UTC, from what the receipt prints.
+
+    `end`: the end's (date, time, zone), or None.
+    """
+    begin = datetime.combine(start_day, start_time)
+    finish = None
+    if end and end[1] is not None:
+        finish = datetime.combine(end[0] or start_day, end[1])
+        if finish < begin and end[0] is None:
+            finish += timedelta(days=1)  # past midnight
+    # A zone printed next to one of the two times holds for the other.
+    end_zone = (end[2] if end else None) or zone
+    zone = zone or end_zone
+    if zone is not None:
+        return (begin.replace(tzinfo=zone).astimezone(timezone.utc),
+                finish.replace(tzinfo=end_zone).astimezone(timezone.utc) if finish else None, ())
+    if finish is not None:
+        return to_utc(begin, finish, sent, home)
+    return begin.replace(tzinfo=home).astimezone(timezone.utc), None, ()
+
+
+def read_when_us(text):
+    """As read_when, and also Walmart's MM/DD/YY: the month first, the year in two figures."""
+    t = re.sub(r"\s+", " ", text).strip()
+    m = re.fullmatch(r"(\d{1,2})/(\d{1,2})/(\d{2}|\d{4})(?:,? (?:at )?(.+))?", t, re.I)
+    if not m:
+        return read_when(text)
+    year = int(m[3]) + (2000 if len(m[3]) == 2 else 0)
+    day = Date(year, int(m[1]), int(m[2]))
+    if m[4] is None:
+        return day, None, None
+    again, clock, zone = read_when(m[4])
+    if again is not None or clock is None:
+        raise ValueError("not a time")
+    return day, clock, zone
+
+
+def parse_known(lines, sent, home, network, own, read=None):
+    """A receipt from a network whose wording is known: its own labels first, then the general ones."""
+    readers = (Labelled(lines, own), Labelled(lines))
+
+    def pick(get):
+        for f in readers:
+            value = get(f)
+            if value is not None:
+                return value
+
+    f = readers[1]
+    total = pick(lambda f: f.one("total", read_money))
+    kwh = pick(lambda f: f.one("kwh", read_kwh))
+    start, end, day = (f.when(field, read) for field in ("start", "end", "date"))
+    start_day, start_time, zone = start or (None, None, None)
+    start_day = start_day or (day[0] if day else None)
+    # Unlike a receipt from an unknown network, never by its day alone.
+    missing = [name for name, value in (("total", total), ("energy in kWh", kwh),
+                                        ("start time", start_time and start_day)) if value is None]
+    if missing:
+        raise ReceiptError("no " + ", no ".join(missing) + " found")
+    if total[0] < 0:
+        raise ReceiptError("it is a refund, not the receipt of one charging session")
+    subtotal, tax, currency = check_figures(f, total, kwh)
+    printed = pick(lambda f: f.text("currency"))
+    if printed and re.fullmatch(r"[A-Za-z]{3}", printed):
+        currency = printed.upper()
+    started, ended, others = session_times(start_day, start_time, zone, end, sent, home)
+    return Receipt(network, pick(lambda f: f.text("id")), pick(lambda f: f.text("station")), started, ended, kwh,
+                   total[0], _tax_rate(tax, subtotal), currency or "USD", other_starts=others)
+
+
+def parse_walmart(lines, sent, home):
+    r = parse_known(lines, sent, home, "Walmart", WALMART, read_when_us)
+    # Walmart's own number is the line "TC # ...", not a labelled field.
+    r.external_id = (next((line for line in lines if line.startswith("TC #")), None)
+                     or f"{r.station} {r.started_at.isoformat()}")
+    return r
+
+
+def parse_ionna(lines, sent, home):
+    r = parse_known(lines, sent, home, "IONNA", IONNA)
+    r.external_id = r.external_id or f"{r.station} {r.started_at.isoformat()}"
+    return r
+
+
+# sender domain -> (subject, parser)
+PARSERS = {
+    "walmart.com": (r"charging session", parse_walmart),
+    "ionna.com": (r"charging session receipt", parse_ionna),
+}
 
 
 def parse_general(message, sent, home):
@@ -508,24 +573,12 @@ def parse_general(message, sent, home):
         if has_pdf(message):
             raise ReceiptError("the receipt is only in an attached PDF, which is not read")
         raise ReceiptError("no " + ", no ".join(missing) + " found")
-    total, currency = total
-    if total < 0:
+    if total[0] < 0:
         raise ReceiptError("it is a refund, not the receipt of one charging session")
     if kwh <= 0:
         raise ReceiptError("it has no energy")
-
-    # The figures must agree with each other where the receipt prints them.
-    subtotal, tax, price = f.one("subtotal", read_money), f.one("tax", read_money), f.one("price", read_price)
-    fees, discounts = f.amounts("fee"), f.amounts("discount")
-    extras = {Decimal(0), fees, -discounts, fees - discounts}
-    if subtotal is not None and tax is not None and not any(close(subtotal[0] + tax[0] + x, total) for x in extras):
-        raise ReceiptError("subtotal and tax do not add up to the total")
-    if subtotal is not None and price is not None and not any(close(kwh * price + x, subtotal[0]) for x in extras):
-        raise ReceiptError("energy times price does not give the subtotal")
-    currencies = {c for c in (currency, subtotal and subtotal[1], tax and tax[1]) if c}
-    if len(currencies) > 1:
-        raise ReceiptError("it has amounts in two currencies")
-    currency = currencies.pop() if currencies else None
+    _, _, currency = check_figures(f, total, kwh)
+    total = total[0]
 
     domain = sender_domain(message["From"]) or "unknown sender"
     station = f.first("station")
@@ -537,22 +590,7 @@ def parse_general(message, sent, home):
     if date_only:
         started = datetime.combine(start_day, Time(0), home).astimezone(timezone.utc)
     else:
-        begin = datetime.combine(start_day, start_time)
-        finish = None
-        if end and end[1] is not None:
-            finish = datetime.combine(end[0] or start_day, end[1])
-            if finish < begin and end[0] is None:
-                finish += timedelta(days=1)  # past midnight
-        # A zone printed next to one of the two times holds for the other.
-        end_zone = (end[2] if end else None) or zone
-        zone = zone or end_zone
-        if zone is not None:
-            started = begin.replace(tzinfo=zone).astimezone(timezone.utc)
-            ended = finish.replace(tzinfo=end_zone).astimezone(timezone.utc) if finish else None
-        elif finish is not None:
-            started, ended, others = to_utc(begin, finish, sent, home)
-        else:
-            started = begin.replace(tzinfo=home).astimezone(timezone.utc)
+        started, ended, others = session_times(start_day, start_time, zone, end, sent, home)
     # The same receipt always gets the same name, and two sessions never share
     # one, even if a network repeats its receipt numbers.
     number = hashlib.sha256(f"{numbers} {started.isoformat()} {total} {kwh}".encode()).hexdigest()[:16]

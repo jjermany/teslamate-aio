@@ -16,7 +16,7 @@ PAGE_SIZE = 25
 HINTS = {
     401: "sign in again: charge-costs tesla-login",
     403: "enable Vehicle Charging Management for the app, then run charge-costs tesla-login again",
-    412: "register the app first: charge-costs tesla-register <domain>",
+    412: "register the app first: charge-costs tesla-setup <domain>",
     421: "wrong region: set TESLA_FLEET_REGION to na or eu",
 }
 
@@ -31,11 +31,29 @@ class Tesla:
 
     # -- sign-in ----------------------------------------------------------
 
+    @property
+    def redirect_uri(self):
+        """TESLA_REDIRECT_URI, or else /callback on the domain that was set up."""
+        if self.cfg.tesla_redirect_uri:
+            return self.cfg.tesla_redirect_uri
+        domain = self.store.get("tesla_domain")
+        if not domain:
+            raise ValueError("run charge-costs tesla-setup <domain> first, or set TESLA_REDIRECT_URI")
+        return f"https://{domain}/callback"
+
+    def signed_in(self):
+        """Whether the saved sign-in still works."""
+        try:
+            self._access(force=True)
+            return True
+        except (NotSignedIn, web.HttpError, KeyError, ValueError):
+            return False
+
     def login_url(self):
         state = pysecrets.token_urlsafe(16)
         return state, AUTHORIZE_URL + "?" + urllib.parse.urlencode({
             "response_type": "code", "client_id": self.cfg.tesla_client_id,
-            "redirect_uri": self.cfg.tesla_redirect_uri, "scope": SCOPES,
+            "redirect_uri": self.redirect_uri, "scope": SCOPES,
             "state": state, "prompt_missing_scopes": "true"})
 
     def finish_login(self, url, state):
@@ -47,7 +65,7 @@ class Tesla:
         self._save(web.request(TOKEN_URL, form={
             "grant_type": "authorization_code", "client_id": self.cfg.tesla_client_id,
             "client_secret": self.cfg.tesla_client_secret, "code": q["code"][0],
-            "audience": self.base, "redirect_uri": self.cfg.tesla_redirect_uri}))
+            "audience": self.base, "redirect_uri": self.redirect_uri}))
 
     def register(self, domain):
         partner = web.request(TOKEN_URL, form={

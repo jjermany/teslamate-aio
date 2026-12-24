@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from conftest import NOW, VIN
 
-from chargecosts import cli, db, mailbox, prices, receipts, tesla
+from chargecosts import cli, db, mailbox, prices, receipts, tesla, web
 from chargecosts.config import Config
 from chargecosts.engine import Engine
 
@@ -56,7 +56,7 @@ def ionna(start, zone=CENTRAL):
 
 
 class FakeImap:
-    box, commands, validity = [], [], b"1"
+    box, commands, validity, missing, selected = [], [], b"1", (), None
 
     def __init__(self, host, ssl_context=None, timeout=None):
         FakeImap.context = ssl_context
@@ -66,6 +66,9 @@ class FakeImap:
 
     def select(self, folder, readonly=False):
         assert readonly
+        if folder.strip('"') in self.missing:
+            return "NO", [b"no such folder"]
+        FakeImap.selected = folder.strip('"')
         return "OK", [b"1"]
 
     def logout(self):
@@ -91,6 +94,7 @@ def imap(monkeypatch):
     monkeypatch.setenv("RECEIPT_IMAP_PASSWORD", "abcd efgh")
     monkeypatch.setattr(mailbox.imaplib, "IMAP4_SSL", FakeImap)
     FakeImap.box, FakeImap.commands, FakeImap.validity = [], [], b"1"
+    FakeImap.missing, FakeImap.selected = (), None
     return FakeImap
 
 
@@ -1082,10 +1086,11 @@ def test_commands(world, imap, tmp_path, capsys, monkeypatch):
     imap.box = [walmart(NOW)]
     assert cli.main(["status"]) == cli.main(["mail-test"]) == cli.main(["run", "--dry-run"]) == 0
     out = capsys.readouterr().out
-    assert "9.74  receipt" in out and "1 receipt(s)" in out
+    assert "9.74  receipt" in out and "1 receipt(s)" in out and "folder [Gmail]/All Mail." in out
     assert cli.main(["tesla-key", "https://car.example.com/"]) == 0
     first = capsys.readouterr().out
     assert "car.example.com {" in first and "BEGIN PUBLIC KEY" in first and "PRIVATE" not in first
+    assert "WARNING: this example answers 404 for every other page on car.example.com" in first
     cli.main(["tesla-key", "car.example.com"])
     assert capsys.readouterr().out == first  # same key again
 
@@ -1100,6 +1105,122 @@ def test_login(world, monkeypatch, capsys):
     monkeypatch.setattr("builtins.input", lambda _: "https://car.example.com/callback?code=C&state=STATE")
     assert cli.main(["tesla-login"]) == 0
     assert json.loads(db.Secrets(Config()).get("tesla_token"))["refresh"] == "r"
+
+
+# -- simpler setup -----------------------------------------------------------------
+
+def folder_read(monkeypatch, folder=None, host=None, missing=()):
+    for name, value in (("RECEIPT_IMAP_FOLDER", folder), ("RECEIPT_IMAP_HOST", host)):
+        monkeypatch.delenv(name, raising=False) if value is None else monkeypatch.setenv(name, value)
+    FakeImap.missing, FakeImap.selected = missing, None
+    with mailbox.Mailbox(Config()) as box:
+        assert box.folder == FakeImap.selected
+        return box.folder, box.name
+
+
+def test_gmail_reads_all_mail_unless_a_folder_is_set(imap, monkeypatch):
+    all_mail, name = folder_read(monkeypatch)
+    assert all_mail == "[Gmail]/All Mail"
+    # an account without that folder: INBOX, and what was seen in one folder is not taken for the other
+    inbox, other_name = folder_read(monkeypatch, missing=["[Gmail]/All Mail"])
+    assert inbox == "INBOX" and other_name != name
+    # a folder that was set always wins, as before; an empty template field is "not set"
+    assert folder_read(monkeypatch, "INBOX")[0] == "INBOX"
+    assert folder_read(monkeypatch, "Receipts")[0] == "Receipts"
+    assert folder_read(monkeypatch, "")[0] == "[Gmail]/All Mail"
+    with pytest.raises(RuntimeError, match="cannot open mail folder 'Receipts'"):
+        folder_read(monkeypatch, "Receipts", missing=["Receipts"])  # and is not swapped for another
+    # another mail server: INBOX
+    assert folder_read(monkeypatch, host="imap.example.org")[0] == "INBOX"
+    with pytest.raises(RuntimeError, match="cannot open mail folder 'INBOX'"):
+        folder_read(monkeypatch, host="imap.example.org", missing=["INBOX"])
+
+
+def test_template_asks_for_little():
+    import xml.dom.minidom
+    from conftest import HERE
+    fields = {c.getAttribute("Name"): c for c in xml.dom.minidom.parse(
+        str(HERE.parent / "unraid/teslamate-aio.xml")).getElementsByTagName("Config")}
+    folder, redirect = fields["RECEIPT_IMAP_FOLDER"], fields["TESLA_REDIRECT_URI"]
+    assert folder.getAttribute("Default") == "" and not folder.childNodes
+    assert redirect.getAttribute("Display") == "advanced" and fields["TESLA_CLIENT_ID"].getAttribute("Display") == "always"
+
+
+@pytest.fixture
+def tesla_app(world, monkeypatch):
+    """An app on developer.tesla.com, and the pages that are online at https://<domain>."""
+    monkeypatch.setenv("TESLA_CLIENT_ID", "id")
+    monkeypatch.setenv("TESLA_CLIENT_SECRET", "secret")
+    monkeypatch.delenv("TESLA_REDIRECT_URI")
+    monkeypatch.setattr(tesla.pysecrets, "token_urlsafe", lambda n: "STATE")
+    world.web.routes["/token"] = {"access_token": "a", "refresh_token": "r", "expires_in": 100}
+    world.web.routes["/api/1/partner_accounts"] = {"response": {}}
+    world.online, real = {}, web.request
+
+    def request(url, *args, **kw):
+        if not url.startswith("https://"):
+            return real(url, *args, **kw)
+        if url not in world.online:
+            raise web.HttpError(404, f"{url.removeprefix('https://')}: HTTP 404")
+        return world.online[url]
+    monkeypatch.setattr(web, "request", request)
+    world.registered = lambda: len([c for c in world.web.calls if c["path"] == "/api/1/partner_accounts"])
+    return world
+
+
+def public_key(curve=None):
+    from cryptography.hazmat.primitives import serialization as s
+    from cryptography.hazmat.primitives.asymmetric import ec
+    return ec.generate_private_key(curve or ec.SECP256R1()).public_key().public_bytes(
+        s.Encoding.PEM, s.PublicFormat.SubjectPublicKeyInfo).decode()
+
+
+KEY_URL = "https://car.example.com" + tesla.KEY_PATH
+
+
+def test_tesla_setup(tesla_app, monkeypatch, capsys):
+    from cryptography.hazmat.primitives.asymmetric import ec
+    setup = lambda: cli.main(["tesla-setup", "https://car.example.com/"])
+    monkeypatch.setattr("builtins.input", lambda _: pytest.fail("asked to sign in"))
+    # the key must be online first, and be a key Tesla accepts
+    for online in (None, "<html>welcome</html>", public_key(ec.SECP384R1())):
+        tesla_app.online = {KEY_URL: online} if online else {}
+        assert setup() == 1
+        assert "charge-costs tesla-key car.example.com" in capsys.readouterr().err
+    assert tesla_app.registered() == 0
+    # any valid key that is online will do: this one was not made by tesla-key
+    tesla_app.online = {KEY_URL: public_key()}
+    monkeypatch.setattr("builtins.input", lambda _: "https://car.example.com/callback?code=C&state=STATE")
+    assert setup() == 0
+    out = capsys.readouterr().out
+    assert "1. Public key: found" in out and "2. Registered car.example.com" in out and "Signed in." in out
+    # with no TESLA_REDIRECT_URI the sign-in comes back to /callback on that domain
+    assert "redirect_uri=https%3A%2F%2Fcar.example.com%2Fcallback" in out
+    code = [c["form"] for c in tesla_app.web.calls if c["form"].get("grant_type") == "authorization_code"]
+    assert [c["redirect_uri"] for c in code] == ["https://car.example.com/callback"]
+    assert json.loads(db.Secrets(Config()).get("tesla_token"))["refresh"] == "r"
+    # again: checked and registered again, and no second sign-in
+    monkeypatch.setattr("builtins.input", lambda _: pytest.fail("asked to sign in again"))
+    assert setup() == 0
+    assert "Already signed in" in capsys.readouterr().out and tesla_app.registered() == 2
+    assert len([c for c in tesla_app.web.calls if c["form"].get("grant_type") == "authorization_code"]) == 1
+
+
+def test_redirect_address(tesla_app, monkeypatch, capsys):
+    monkeypatch.setattr("builtins.input", lambda _: "https://x.example/?code=C&state=STATE")
+    # nothing to go by yet
+    assert cli.main(["tesla-login"]) == 1
+    assert "charge-costs tesla-setup <domain>" in capsys.readouterr().err
+    assert cli.main(["tesla-setup", "not a domain"]) == 1
+    # the domain given to tesla-key is remembered
+    assert cli.main(["tesla-key", "car.example.com"]) == 0
+    assert cli.main(["tesla-login"]) == 0
+    assert "redirect_uri=https%3A%2F%2Fcar.example.com%2Fcallback" in capsys.readouterr().out
+    # a redirect URI that is set wins, as before
+    monkeypatch.setenv("TESLA_REDIRECT_URI", "https://other.example.com/back")
+    assert cli.main(["tesla-login"]) == 0
+    assert "redirect_uri=https%3A%2F%2Fother.example.com%2Fback" in capsys.readouterr().out
+    assert tesla_app.web.calls[-1]["form"]["redirect_uri"] == "https://other.example.com/back"
 
 
 def test_off_by_default(world, monkeypatch):

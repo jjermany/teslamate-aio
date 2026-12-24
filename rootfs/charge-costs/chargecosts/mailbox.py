@@ -31,17 +31,20 @@ class Mailbox:
         # Without a context imaplib does not check the server's certificate.
         self.imap = imaplib.IMAP4_SSL(self.cfg.mail_host, ssl_context=ssl.create_default_context(), timeout=30)
         password = self.cfg.mail_password
-        if self.cfg.mail_host.endswith("gmail.com"):
+        if self.cfg.mail_at_gmail:
             password = password.replace(" ", "")
         self.imap.login(self.cfg.mail_user, password)
-        status, data = self.imap.select('"' + self.cfg.mail_folder.replace('"', "") + '"', readonly=True)
-        if status != "OK":
-            raise RuntimeError(f"cannot open mail folder {self.cfg.mail_folder!r}")
+        for self.folder in self.cfg.mail_folders:
+            status, data = self.imap.select('"' + self.folder.replace('"', "") + '"', readonly=True)
+            if status == "OK":
+                break
+        else:
+            raise RuntimeError(f"cannot open mail folder {self.folder!r}")
         # UIDs name the same email until the server changes UIDVALIDITY. With
         # it, an email that was dealt with can be skipped without a download.
         validity = self.imap.response("UIDVALIDITY")[1][0]
         self.name = hashlib.sha256(b"\n".join(
-            [self.cfg.mail_host.encode(), self.cfg.mail_user.encode(), self.cfg.mail_folder.encode(), validity])
+            [self.cfg.mail_host.encode(), self.cfg.mail_user.encode(), self.folder.encode(), validity])
         ).hexdigest() if validity else None
         self.not_receipts, self.complete = [], True
         return self

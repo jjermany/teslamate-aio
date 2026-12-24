@@ -252,3 +252,124 @@ def test_tesla_and_known_senders():
     assert not receipts.known_sender("x@walmart.com.evil.example")
     assert receipts.hidden("<1@voltco.example>").startswith("sha256:")
     assert "voltco" not in receipts.hidden("<1@voltco.example>")
+
+
+# -- Walmart and IONNA: their own wording, read with the same tolerance --------
+
+WALMART = [("TC #1234", ""), ("Store location", "Walmart #1, ANYTOWN, TX"),
+           ("Total includes all discounts, taxes and fees", "$9.74"),
+           ("Start time", "11/30/26 7:30PM"), ("End time", "11/30/26 7:52PM"),
+           ("Total energy delivered", "20.0001 kWh"), ("Total energy billed", "20.000 kWh"),
+           ("Price per kWh", "$0.45"), ("Subtotal", "$9.00"), ("Tax", "$0.74")]
+IONNA = [("Sale Amount", "3.90 USD"), ("Tax (8.25%)", "0.32 USD"), ("Total Cost", "4.22 USD"),
+         ("Location", "Anytown, TX Rechargery"), ("Start Time", "Nov 30, 2026, 7:30:00 PM"),
+         ("End Time", "Nov 30, 2026, 7:52:00 PM"), ("Total Energy", "10.0000 kWh"), ("Transaction ID", "abc-1"),
+         ("Currency", "USD")]
+
+
+def reworded(pairs, labels=(), values=(), without=()):
+    """The receipt with some labels renamed, some values changed and some rows left out."""
+    labels, values = dict(labels), dict(values)
+    return [(labels.get(label, label), values.get(label, value)) for label, value in pairs if label not in without]
+
+
+def walmart(pairs=WALMART, html=None):
+    return email(html=html or table(pairs), subject="Charging session summary",
+                 sender="EV Charging at Walmart <help@walmart.com>")
+
+
+def ionna(pairs=IONNA):
+    return email(html=table(pairs), subject="Your charging session receipt", sender="IONNA <donotreply@ionna.com>")
+
+
+def what(r):
+    return (r.network, r.external_id, r.station, r.started_at, r.ended_at, r.kwh, r.total, r.tax_rate, r.currency,
+            r.general, r.date_only)
+
+
+AS_WALMART = ("Walmart", "TC #1234", "Walmart #1, ANYTOWN, TX", START, END, Decimal("20.000"), Decimal("9.74"),
+              Decimal("0.08222"), "USD", False, False)
+AS_IONNA = ("IONNA", "abc-1", "Anytown, TX Rechargery", START, END, Decimal("10.0000"), Decimal("4.22"),
+            Decimal("0.08205"), "USD", False, False)
+
+
+def test_walmart_and_ionna_as_they_are_sent_today():
+    assert what(read(walmart())) == AS_WALMART
+    assert what(read(ionna())) == AS_IONNA
+    assert receipts.PARSER_VERSION >= 3  # emails that failed before are read once more
+
+
+def test_walmart_with_small_changes_in_the_wording():
+    for labels in ({"Start time": "Start time:"}, {"Start time": "Session started", "End time": "Session ended"},
+                   {"Start time": "START  TIME", "Total energy billed": "Energy billed (kWh):"},
+                   {"Total includes all discounts, taxes and fees": "Total includes all discounts, taxes, and fees:"},
+                   {"Total includes all discounts, taxes and fees": "Total paid", "Store location": "Location",
+                    "Tax": "Sales tax", "Subtotal": "Sub total"}):
+        assert what(read(walmart(reworded(WALMART, labels)))) == AS_WALMART, labels  # the same bill, the same name
+    # and with a little space before AM or PM, or seconds
+    times = {"Start time": "11/30/26 7:30 PM", "End time": "11/30/2026, 7:52:00 pm"}
+    assert what(read(walmart(reworded(WALMART, values=times)))) == AS_WALMART
+
+
+def test_walmart_with_label_and_value_on_one_line():
+    lines = ["TC #1234"] + [f"{label}: {value}" for label, value in WALMART[1:]]
+    assert what(read(walmart(html=paragraphs(lines)))) == AS_WALMART
+    lines = ["TC #1234", "Store location", "Walmart #1, ANYTOWN, TX"] + [
+        f"{label} {value}" for label, value in WALMART[2:] if "time" not in label] + [
+        "Start time - 11/30/26 7:30PM", "End time - 11/30/26 7:52PM"]
+    assert what(read(walmart(html=paragraphs(lines)))) == AS_WALMART
+
+
+def test_walmart_cost_is_for_the_energy_billed():
+    more = reworded(WALMART, values={"Total energy delivered": "21.900 kWh"})
+    assert read(walmart(more)).kwh == Decimal("20.000")
+    # only one of the two printed: that one
+    assert read(walmart(reworded(WALMART, without=["Total energy billed"]))).kwh == Decimal("20.0001")
+
+
+def test_walmart_date_has_the_month_first():
+    """03/04/26 is refused from an unknown network; Walmart is known to mean March 4."""
+    march = {"Start time": "03/04/26 7:30PM", "End time": "03/04/26 7:52PM"}
+    r = read(walmart(reworded(WALMART, values=march)))
+    assert r.started_at == datetime(2026, 3, 4, 19, 30, tzinfo=CENTRAL)
+    assert "start time" in refused(changed(session="03/04/2026 7:30 PM"))
+
+
+def test_walmart_and_ionna_figures_must_agree():
+    assert refused(walmart(reworded(WALMART, values={"Total includes all discounts, taxes and fees": "$10.74"}))) == (
+        "subtotal and tax do not add up to the total")
+    assert refused(walmart(reworded(WALMART, values={"Price per kWh": "$0.55"}))) == (
+        "energy times price does not give the subtotal")
+    assert refused(ionna(reworded(IONNA, values={"Total Cost": "5.22 USD"}))) == (
+        "subtotal and tax do not add up to the total")
+    assert refused(walmart(reworded(WALMART, values={"Subtotal": "$8.00"}) + [("Sub total", "$9.00")])) == (
+        "it has more than one subtotal")
+    # figures that are not printed are not missed
+    r = read(walmart(reworded(WALMART, without=["Price per kWh", "Subtotal", "Tax"])))
+    assert (r.total, r.kwh, r.tax_rate) == (Decimal("9.74"), Decimal("20.000"), None)
+    # a fee that is listed explains the difference
+    fee = reworded(WALMART, values={"Total includes all discounts, taxes and fees": "$10.74"}) + [("Idle fee", "$1.00")]
+    assert read(walmart(fee)).total == Decimal("10.74")
+
+
+def test_price_is_printed_rounded():
+    """61.3 kWh at $0.4549 is $27.89, and the receipt says $0.45."""
+    long = {"Total energy billed": "61.300 kWh", "Subtotal": "$27.89", "Tax": "$2.29",
+            "Total includes all discounts, taxes and fees": "$30.18"}
+    assert read(walmart(reworded(WALMART, values=long))).total == Decimal("30.18")
+    assert refused(walmart(reworded(WALMART, values={**long, "Price per kWh": "$0.4000"}))) == (
+        "energy times price does not give the subtotal")
+
+
+def test_ionna_with_small_changes_in_the_wording():
+    for labels in ({"Start Time": "Start time:", "End Time": "End time:"},
+                   {"Start Time": "Session Start", "End Time": "Session End", "Total Energy": "Energy Delivered"},
+                   {"Total Cost": "Total", "Transaction ID": "Transaction ID:", "Location": "Station"},
+                   {"Tax (8.25%)": "Tax", "Sale Amount": "Subtotal"}):
+        assert what(read(ionna(reworded(IONNA, labels)))) == AS_IONNA, labels
+
+
+def test_walmart_and_ionna_need_a_start_time():
+    assert refused(walmart(reworded(WALMART, {"Start time": "Plugged"}))) == "no start time found"
+    assert refused(walmart(reworded(WALMART, values={"Start time": "11/30/26"}))) == "no start time found"
+    assert refused(ionna(reworded(IONNA, {"Total Cost": "Balance"}))) == "no total found"

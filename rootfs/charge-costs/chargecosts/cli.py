@@ -126,7 +126,7 @@ def mail_test(cfg):
         first = datetime.now(timezone.utc).date() - timedelta(days=cfg.lookback_days)
         found = list(box.candidates([(first, None)]))
     known = [h for _, _, h, _ in found if receipts.find_parser(h["From"], h["Subject"])]
-    print(f"Signed in to {cfg.mail_host} as {cfg.mail_user}, folder {cfg.mail_folder}.")
+    print(f"Signed in to {cfg.mail_host} as {cfg.mail_user}, folder {box.folder}.")
     print(f"{len(known)} receipt(s) from Walmart or IONNA in the last {cfg.lookback_days} days:")
     for h in known:
         print(f"  {h['Date']}  {h['From']}  {h['Subject']}")
@@ -137,9 +137,18 @@ def mail_test(cfg):
 
 def _tesla(cfg):
     from .tesla import Tesla
-    if not (cfg.tesla_client_id and cfg.tesla_client_secret and cfg.tesla_redirect_uri):
-        raise RuntimeError("set TESLA_CLIENT_ID, TESLA_CLIENT_SECRET and TESLA_REDIRECT_URI first")
+    if not (cfg.tesla_client_id and cfg.tesla_client_secret):
+        raise RuntimeError("set TESLA_CLIENT_ID and TESLA_CLIENT_SECRET first")
     return Tesla(cfg, db.Secrets(cfg))
+
+
+def _domain(store, domain):
+    """Checks the domain and remembers it: the sign-in comes back to https://<domain>/callback."""
+    import re
+    if not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}", domain, re.I):
+        raise RuntimeError(f"{domain!r} is not a domain name such as car.example.com")
+    store.set("tesla_domain", domain.lower())
+    return domain.lower()
 
 
 def tesla_key(cfg, domain):
@@ -148,6 +157,7 @@ def tesla_key(cfg, domain):
     from cryptography.hazmat.primitives.asymmetric import ec
     from .tesla import KEY_PATH
     store = db.Secrets(cfg)
+    domain = _domain(store, domain)
     pem = store.get("tesla_private_key")
     if pem:
         key = s.load_pem_private_key(pem.encode(), None)
@@ -156,7 +166,8 @@ def tesla_key(cfg, domain):
         store.set("tesla_private_key", key.private_bytes(
             s.Encoding.PEM, s.PrivateFormat.PKCS8, s.NoEncryption()).decode())
     public = key.public_key().public_bytes(s.Encoding.PEM, s.PublicFormat.SubjectPublicKeyInfo).decode().strip()
-    print(f"""Add this to your Caddyfile and reload Caddy. It serves one public file and nothing else.
+    print(f"""Publish this public key at https://{domain}{KEY_PATH}
+Any web server works. With Caddy, add this to your Caddyfile and reload Caddy:
 
 {domain} {{
 handle {KEY_PATH} {{
@@ -170,30 +181,70 @@ respond 404
 }}
 }}
 
-Then run: charge-costs tesla-register {domain}""")
+WARNING: this example answers 404 for every other page on {domain}. Use it as it is only for a
+domain that serves nothing else. If {domain} already has a site in your Caddyfile, add only the
+first "handle" block to that site.
+
+Then run: charge-costs tesla-setup {domain}""")
+
+
+def public_key_online(domain):
+    """Tesla fetches the app's public key from the domain. Any valid key there will do."""
+    from cryptography.hazmat.primitives import serialization as s
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from .tesla import KEY_PATH
+    url = f"https://{domain}{KEY_PATH}"
+    how = f"charge-costs tesla-key {domain} creates a key and shows how to publish it"
+    try:
+        pem = web.request(url, raw=True)
+    except web.HttpError as e:
+        raise RuntimeError(f"the public key is not online yet ({e}); {how}") from None
+    try:
+        key = s.load_pem_public_key(pem.encode())
+    except Exception:
+        raise RuntimeError(f"{url} does not show a public key; {how}") from None
+    if not isinstance(key, ec.EllipticCurvePublicKey) or key.curve.name != "secp256r1":
+        raise RuntimeError(f"the key at {url} is not the kind Tesla asks for (EC, prime256v1); {how}")
+    return url
 
 
 def tesla_register(cfg, domain):
-    from .tesla import KEY_PATH
     tesla = _tesla(cfg)
-    if "BEGIN PUBLIC KEY" not in web.request(f"https://{domain}{KEY_PATH}", raw=True):
-        raise RuntimeError(f"https://{domain}{KEY_PATH} does not show the public key yet")
+    domain = _domain(tesla.store, domain)
+    public_key_online(domain)
     tesla.register(domain)
     print("Registered. Next: charge-costs tesla-login")
 
 
-def tesla_login(cfg):
-    tesla = _tesla(cfg)
+def _login(tesla):
     state, url = tesla.login_url()
-    print(f"""1. Open this address and sign in to Tesla:
+    print(f"""Open this address and sign in to Tesla:
 
 {url}
 
-2. Your browser then goes to {cfg.tesla_redirect_uri}, which shows an error. That is expected.
-3. Copy the whole address from the address bar and paste it here.
+Your browser then goes to {tesla.redirect_uri}, which shows an error. That is expected.
+Copy the whole address from the address bar and paste it here.
 """)
     tesla.finish_login(input("Address: "), state)
     print("Signed in. Test it with: charge-costs run --dry-run")
+
+
+def tesla_login(cfg):
+    _login(_tesla(cfg))
+
+
+def tesla_setup(cfg, domain):
+    """Key online, domain registered, signed in: each step is checked, and all can be done again."""
+    tesla = _tesla(cfg)
+    domain = _domain(tesla.store, domain)
+    print(f"1. Public key: found at {public_key_online(domain)}")
+    tesla.register(domain)
+    print(f"2. Registered {domain} with Tesla.")
+    if tesla.signed_in():
+        print("3. Already signed in to Tesla. To sign in again: charge-costs tesla-login")
+        return
+    print("3. Sign in:\n")
+    _login(tesla)
 
 
 def main(argv=None):
@@ -206,9 +257,11 @@ def main(argv=None):
     sub.add_parser("mail-test", help="check the mailbox sign-in and list receipts")
     i = sub.add_parser("import-receipt", help="read one saved email (.eml)")
     i.add_argument("file", help="path, or - for standard input")
-    for name, text in (("tesla-key", "create the key Tesla asks for"), ("tesla-register", "register your domain")):
+    for name, text in (("tesla-key", "create the key Tesla asks for and show how to publish it"),
+                       ("tesla-setup", "check the published key, register your domain and sign in to Tesla"),
+                       ("tesla-register", "only register your domain")):
         sub.add_parser(name, help=text).add_argument("domain")
-    sub.add_parser("tesla-login", help="sign in to Tesla")
+    sub.add_parser("tesla-login", help="only sign in to Tesla")
     args = p.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="[charge-costs] %(message)s", stream=sys.stdout)
@@ -225,6 +278,7 @@ def main(argv=None):
         {"run": lambda: run_once(cfg, args.dry_run), "status": lambda: status(cfg),
          "mail-test": lambda: mail_test(cfg), "import-receipt": lambda: import_receipt(cfg, args.file),
          "tesla-key": lambda: tesla_key(cfg, domain), "tesla-register": lambda: tesla_register(cfg, domain),
+         "tesla-setup": lambda: tesla_setup(cfg, domain),
          "tesla-login": lambda: tesla_login(cfg)}[args.cmd]()
     except (KeyboardInterrupt, EOFError):
         return 130

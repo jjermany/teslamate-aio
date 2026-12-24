@@ -126,6 +126,29 @@ For every finished fast charging session it uses the best cost it has:
 3. **An estimate** from the price posted for that charger at that hour, so
    there is a number until the bill arrives.
 
+### Setup
+
+1. Back up the database, then set `CHARGE_COSTS_ENABLED=true`. Estimates need
+   nothing else.
+2. **Receipts (optional).** Set `RECEIPT_IMAP_USER` and `RECEIPT_IMAP_PASSWORD`
+   to the mailbox your receipts arrive in, then run `charge-costs mail-test`
+   in the container's console. Gmail needs an
+   [app password](https://myaccount.google.com/apppasswords), which needs
+   2-Step Verification. The password opens the whole mailbox to this
+   container; a separate mailbox that only gets forwarded receipts avoids that.
+3. **Supercharger bills (optional).** On
+   [developer.tesla.com](https://developer.tesla.com) create an app (free)
+   with the grant type "Authorization Code and Machine-to-Machine", allowed
+   origin `https://<domain>`, redirect URI `https://<domain>/callback` (the
+   page does not have to exist), the scopes Vehicle Information and Vehicle
+   Charging Management, and a low billing limit. Set `TESLA_CLIENT_ID` and
+   `TESLA_CLIENT_SECRET`. Run `charge-costs tesla-key <domain>`, publish the
+   key as it shows, then run `charge-costs tesla-setup <domain>`.
+4. Run `charge-costs run --dry-run` to see what it would do, and
+   `charge-costs status` to see where each cost came from.
+
+### How it works
+
 A price TeslaMate calculated from a geofence counts as an estimate. If a cost
 is wrong, type the right one in TeslaMate; to let the add-on fill it in again,
 clear the field. A bill is only used if one session fits it: started within 10
@@ -159,9 +182,6 @@ a bill, the mailbox is not opened and Tesla is not asked.
 - **To try again now:** `charge-costs run` in the container's console searches
   for every bill that is still needed, whatever its age.
 
-Back up the database before you turn this on. To see what it would do first,
-open the container's console and run `charge-costs run --dry-run`.
-
 ### Estimates
 
 By default prices come from [ev-price-feed](https://github.com/mjyousse/ev-price-feed),
@@ -180,7 +200,12 @@ older than 3 days get the price of the day they happened, if the feed has it
 
 ### Receipt emails
 
-**Walmart** and **IONNA** have their own parser. Their receipts print times
+**Walmart** and **IONNA** have their own parser. It reads labels with the same
+tolerance as the general parser below ("Start time:" or "Session started" for
+"Start time", the value on the same line or the next) and checks the figures
+the same way where they are printed. It also knows what is theirs: Walmart
+prints the month first and the year in two figures, and the cost is for the
+energy billed, not the energy delivered. Their receipts print times
 without a time zone, so the zone is worked out from when the email was sent.
 An email that took an hour to arrive looks like one sent at once from the
 next time zone: then the start is tried both ways, first as if the email was
@@ -224,39 +249,31 @@ Of an email that is not a charging receipt, nothing is logged or stored: not
 its subject, its sender or its text, only a hash so that it is not downloaded
 again.
 
-An IMAP password opens the whole mailbox, so a separate one is still the
-safer choice:
+At Gmail it reads "All Mail", so a receipt that a filter archived is found too
+(INBOX if that folder cannot be opened, and at other mail servers).
+`RECEIPT_IMAP_FOLDER` names another folder or Gmail label, and
+`RECEIPT_IMAP_HOST` another server than `imap.gmail.com`.
 
-1. Create a new mailbox, for example a second Gmail account.
-2. In your own Gmail: Settings, Forwarding, add that address and confirm it.
-   Then create a filter that forwards the receipts, for example
-   `from:(help@walmart.com OR donotreply@ionna.com) subject:charging`, with
-   the addresses of the other networks you use.
-3. In the new account turn on 2-Step Verification and create an app password.
-4. Set `RECEIPT_IMAP_USER` and `RECEIPT_IMAP_PASSWORD`, then run
-   `charge-costs mail-test` in the container's console.
-
-Gmail does not forward old mail. For an old receipt use "Download message" in
-Gmail and `charge-costs import-receipt <file>`. If you forward a receipt
-yourself more than 3 days after the session, import it the same way: the
-mailbox is searched by the day an email arrived.
+A receipt that the search does not reach, for example one that arrived more
+than 3 days after its session or in another mailbox, can be added by hand:
+"Download message" in Gmail, then `charge-costs import-receipt <file>`.
 
 ### Supercharger bills
 
-These come from Tesla's Fleet API, which needs your own (free to create) app:
+These come from Tesla's Fleet API, through your own app (step 3 of the setup).
 
-1. On [developer.tesla.com](https://developer.tesla.com) create an app with the
-   grant type "Authorization Code and Machine-to-Machine", allowed origin
-   `https://<your-domain>`, redirect URI `https://<your-domain>/callback` (the
-   page does not have to exist) and the scopes Vehicle Information and Vehicle Charging Management. Set a low
-   billing limit.
-2. Set `TESLA_CLIENT_ID`, `TESLA_CLIENT_SECRET` and `TESLA_REDIRECT_URI`
-   (exactly as in the app) in the template.
-3. In the container's console run `charge-costs tesla-key <your-domain>`. It
-   creates the key Tesla asks every app for and prints a Caddy site that
-   publishes the public half (any web server works).
-4. Run `charge-costs tesla-register <your-domain>`, then
-   `charge-costs tesla-login`.
+`charge-costs tesla-setup <domain>` checks that the public key is online at
+your domain, registers the domain with Tesla and signs you in. Any valid key
+that is already online is fine, and the command can be run again at any time.
+
+`charge-costs tesla-key <domain>` creates a key and prints a Caddy site that
+publishes it; any web server works. **That Caddy example answers 404 for every
+other page on the domain.** Use it as it is only for a domain that serves
+nothing else; for a domain that already has a site, add only its first
+`handle` block to that site.
+
+The sign-in comes back to `https://<domain>/callback`. Set
+`TESLA_REDIRECT_URI` only if your app uses another redirect URI.
 
 The sign-in is stored in the database, encrypted with `ENCRYPTION_KEY`. Tesla
 is asked at most once an hour, and only as described under "Charging costs".
@@ -266,7 +283,8 @@ is asked at most once an hour, and only as described under "Charging costs".
 Run these in the container's console: `charge-costs status` (where each cost
 came from), `run` (also searches again for every bill that is still needed),
 `run --dry-run`, `mail-test`, `import-receipt` (waits up to a minute if a
-check is running, then asks you to try again).
+check is running, then asks you to try again), `tesla-key`, `tesla-setup`.
+`tesla-register` and `tesla-login` do one step of `tesla-setup` each.
 
 Less common variables: `CHARGE_COSTS_INTERVAL` (seconds between checks,
 default 180), `CHARGE_COSTS_LOOKBACK_DAYS` (90, how far back `mail-test`

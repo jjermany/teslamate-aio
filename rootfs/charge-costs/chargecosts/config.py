@@ -50,7 +50,8 @@ class Config:
     mail_user: str = field(default_factory=lambda: _s("RECEIPT_IMAP_USER"))
     # Google shows app passwords in groups of four; the spaces are not part of it.
     mail_password: str = field(default_factory=lambda: _s("RECEIPT_IMAP_PASSWORD"))
-    mail_folder: str = field(default_factory=lambda: _s("RECEIPT_IMAP_FOLDER", "INBOX"))
+    # Empty: all mail at Gmail, where a filter may have archived the receipt; INBOX elsewhere.
+    mail_folder: str = field(default_factory=lambda: _s("RECEIPT_IMAP_FOLDER"))
 
     tesla_client_id: str = field(default_factory=lambda: _s("TESLA_CLIENT_ID"))
     tesla_client_secret: str = field(default_factory=lambda: _s("TESLA_CLIENT_SECRET"))
@@ -68,6 +69,17 @@ class Config:
     @property
     def mail_enabled(self):
         return bool(self.mail_user and self.mail_password)
+
+    @property
+    def mail_at_gmail(self):
+        return self.mail_host.lower().endswith(("gmail.com", "googlemail.com"))
+
+    @property
+    def mail_folders(self):
+        """The folders to try, in order. A folder that was set is the only one."""
+        if self.mail_folder:
+            return [self.mail_folder]
+        return ["[Gmail]/All Mail", "INBOX"] if self.mail_at_gmail else ["INBOX"]
 
     @property
     def tesla_enabled(self):
