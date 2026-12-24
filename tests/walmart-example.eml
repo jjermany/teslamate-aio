@@ -1,0 +1,30 @@
+From: EV Charging at Walmart <help@walmart.com>
+Subject: Charging session summary
+Date: Tue, 01 Dec 2026 01:52:30 +0000
+Message-ID: <1@example>
+MIME-Version: 1.0
+Content-Type: multipart/alternative;
+ boundary="===============3678932736138254408=="
+
+--===============3678932736138254408==
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+
+see HTML
+
+--===============3678932736138254408==
+Content-Type: text/html; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+<html><head><style>x{}</style></head><body><table><tr><td>TC #1234</td><td><b=
+></b></td></tr><tr><td>Store location</td><td><b>Walmart #1, ANYTOWN, TX</b><=
+/td></tr><tr><td>Total includes all discounts, taxes and fees</td><td><b>$9.7=
+4</b></td></tr><tr><td>Start time</td><td><b>11/30/26 7:30PM</b></td></tr><tr=
+><td>End time</td><td><b>11/30/26 7:52PM</b></td></tr><tr><td>Total energy de=
+livered</td><td><b>20.0001 kWh</b></td></tr><tr><td>Total energy billed</td><=
+td><b>20.000 kWh</b></td></tr><tr><td>Price per kWh</td><td><b>$0.45</b></td>=
+</tr><tr><td>Subtotal</td><td><b>$9.00</b></td></tr><tr><td>Tax</td><td><b>$0=
+.74</b></td></tr></table></body></html>
+
+--===============3678932736138254408==--

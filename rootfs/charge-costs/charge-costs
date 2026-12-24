@@ -1,0 +1,4 @@
+#!/bin/sh
+# Runs the charging cost add-on, for example: charge-costs status
+export PYTHONPATH=/opt/charge-costs PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+exec /usr/bin/python3 -m chargecosts "$@"

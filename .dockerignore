@@ -2,3 +2,5 @@
 .github
 unraid
 README.md
+tests
+**/__pycache__
