@@ -152,22 +152,34 @@ class Engine:
             complete = True
             with Mailbox(self.cfg) as box:
                 # Emails that were dealt with are skipped without a download.
+                # One that failed is read once more when the parsers change.
+                version = receipts.PARSER_VERSION
+                again = lambda result: result.startswith(("failed", "unsupported"))
                 done = [] if box.name is None else [str(r["uid"]) for r in db.query(
-                    self.conn, "SELECT uid FROM charge_costs.mail_uids WHERE mailbox = %s", (box.name,))]
+                    self.conn, "SELECT uid FROM charge_costs.mail_uids WHERE mailbox = %s AND (final OR parser = %s)",
+                    (box.name, version))]
                 new = []
                 for uid, key, headers, load in box.candidates(days, set(done)):
-                    if db.query(self.conn, "SELECT 1 FROM charge_costs.mail_seen WHERE message_key = %s", (key,)):
-                        new.append(uid)
-                        continue
-                    if self.read_receipt(key, headers, load):
-                        new.append(uid)
+                    known = bool(receipts.find_parser(headers["From"], headers["Subject"]))
+                    if not known:
+                        key = receipts.hidden(key)  # it may be private mail
+                    seen = db.query(self.conn, "SELECT result, parser FROM charge_costs.mail_seen "
+                                               "WHERE message_key = %s", (key,))
+                    if seen and not (again(seen[0]["result"]) and seen[0]["parser"] < version):
+                        result = seen[0]["result"]
                     else:
+                        result = self.read_receipt(key, headers, load, known)
+                        self.commit()
+                    if result is None:
                         complete = False
-                    self.commit()
+                    else:
+                        new.append((uid, not again(result)))
                 if box.name is not None:
-                    for uid in new + box.not_receipts:
-                        db.query(self.conn, "INSERT INTO charge_costs.mail_uids (mailbox, uid) VALUES (%s, %s) "
-                                            "ON CONFLICT DO NOTHING", (box.name, int(uid)))
+                    for uid, final in new + [(uid, True) for uid in box.not_receipts]:
+                        db.query(self.conn, """
+                            INSERT INTO charge_costs.mail_uids (mailbox, uid, parser, final) VALUES (%s, %s, %s, %s)
+                            ON CONFLICT (mailbox, uid) DO UPDATE SET parser = EXCLUDED.parser, final = EXCLUDED.final
+                            """, (box.name, int(uid), version, final))
                 complete = complete and box.complete
             # Only a search in which every query was answered and every email
             # was fetched counts. Otherwise the same sessions are due again
@@ -180,32 +192,49 @@ class Engine:
             self.recover()
             self.warn_once("receipts", f"cannot read the mailbox: {e}")
 
-    def read_receipt(self, key, headers, load):
-        """Reads one email and records the result. False: try it again later."""
-        subject = f"{headers['Subject']!r} from {headers['From']}"
-        if not receipts.find_parser(headers["From"], headers["Subject"]):
-            result = "unsupported"
-            log.warning("receipts: %s is from a network without a parser yet", subject)
-        else:
-            message = load()
-            if message is None:
-                # The server did not hand it over. The next emails are still read.
-                self.warn_once(f"receipt {key}", f"could not download {subject}; trying again later")
-                return False
-            try:
-                receipt = receipts.parse_message(message, self.cfg.tz)
-            except Exception as e:
-                # Also mail that cannot be decoded at all, such as an unknown
-                # character set: one bad email must not block the ones after it.
-                reason = str(e) if isinstance(e, receipts.ReceiptError) else f"{type(e).__name__}: {e}"
-                result = f"failed: {reason}"
-                log.warning("receipts: could not read %s: %s", subject, reason)
+    def read_receipt(self, key, headers, load, known):
+        """Reads one email, records the result and returns it. None: try it again later.
+
+        `known`: it is a charging email from a network with its own parser,
+        and may be named in the log. Any other email may be private mail that
+        only mentions charging or kWh: its subject, sender and text are never
+        logged or stored. Only if it is a charging receipt are its figures
+        and the sender's domain kept, as a bill.
+        """
+        name = f"{headers['Subject']!r} from {headers['From']}" if known else "an email"
+        message = load()
+        if message is None:
+            # The server did not hand it over. The next emails are still read.
+            self.warn_once(f"receipt {key}" if known else "receipts",
+                           f"could not download {name}; trying again later")
+            return None
+        try:
+            receipt = receipts.parse_message(message, self.cfg.tz)
+        except Exception as e:
+            # Also mail that cannot be decoded at all, such as an unknown
+            # character set: one bad email must not block the ones after it.
+            # A ReceiptError names the field, never what the email says.
+            if isinstance(e, receipts.ReceiptError):
+                reason = str(e)
             else:
-                self.store_receipt(receipt)
-                result = "read"
-        db.query(self.conn, "INSERT INTO charge_costs.mail_seen (message_key, result) VALUES (%s, %s) "
-                            "ON CONFLICT DO NOTHING", (key, result))
-        return True
+                reason = f"{type(e).__name__}: {e}" if known else type(e).__name__
+            if known:
+                result = f"failed: {reason}"
+                log.warning("receipts: could not read %s: %s", name, reason)
+            elif receipts.looks_like_receipt(headers["Subject"]):
+                result = "unsupported"
+                log.warning("receipts: an email that looks like a charging receipt was not used: %s", reason)
+            else:
+                result = "ignored"  # not a receipt: nothing about it is logged
+        else:
+            self.store_receipt(receipt)
+            result = "read"
+        db.query(self.conn, """
+            INSERT INTO charge_costs.mail_seen (message_key, result, parser) VALUES (%s, %s, %s)
+            ON CONFLICT (message_key) DO UPDATE
+            SET result = EXCLUDED.result, parser = EXCLUDED.parser, seen_at = now()""",
+                 (key, result, receipts.PARSER_VERSION))
+        return result
 
     def add_receipt(self, message):
         r = receipts.parse_message(message, self.cfg.tz)
@@ -213,24 +242,27 @@ class Engine:
         return r
 
     def store_receipt(self, r):
-        self.add_bill(dict(source="receipt", external_id=f"{r.network}:{r.external_id}", network=r.network,
-                           station=r.station, vin=None, started_at=r.started_at, ended_at=r.ended_at, kwh=r.kwh,
-                           total=r.total, tax_rate=r.tax_rate, currency=r.currency))
+        # From the general parser: the network is the sender's domain.
+        self.add_bill(dict(source=db.GENERAL if r.general else "receipt", external_id=f"{r.network}:{r.external_id}",
+                           network=r.network, station=r.station, vin=None, started_at=r.started_at,
+                           ended_at=r.ended_at, kwh=r.kwh, total=r.total, tax_rate=r.tax_rate,
+                           currency=r.currency or self.cfg.currency, date_only=r.date_only))
 
     def add_bill(self, bill):
         # Tesla adds idle and congestion fees later: a changed total is
         # matched again.
         rows = db.query(self.conn, """
             INSERT INTO charge_costs.bills
-                (source, external_id, network, station, vin, started_at, ended_at, kwh, total, tax_rate, currency)
+                (source, external_id, network, station, vin, started_at, ended_at, kwh, total, tax_rate, currency,
+                 date_only)
             VALUES (%(source)s, %(external_id)s, %(network)s, %(station)s, %(vin)s, %(started_at)s, %(ended_at)s,
-                    %(kwh)s, %(total)s, %(tax_rate)s, %(currency)s)
+                    %(kwh)s, %(total)s, %(tax_rate)s, %(currency)s, %(date_only)s)
             ON CONFLICT (source, external_id) DO UPDATE
             SET total = EXCLUDED.total, kwh = EXCLUDED.kwh, ended_at = EXCLUDED.ended_at, status = 'pending'
             WHERE bills.total <> EXCLUDED.total
-            RETURNING id""", bill)
+            RETURNING id""", {"date_only": False, **bill})
         if rows:
-            log.info("%s: %s, %s kWh, %s %s", bill["source"], bill["station"], bill["kwh"],
+            log.info("%s: %s, %s kWh, %s %s", bill["source"], bill["station"] or bill["network"], bill["kwh"],
                      bill["total"], bill["currency"])
 
     def collect_tesla(self):
@@ -301,26 +333,40 @@ class Engine:
 
         if bill["currency"] != self.cfg.currency:
             return undecided(f"it is in {bill['currency']}, not {self.cfg.currency}")
+        general, when = bill["source"] == db.GENERAL, "at that time"
         if bill["charging_process_id"]:
             found = db.sessions(self.conn, "cp.id = %s", (bill["charging_process_id"],))
         else:
-            near = db.sessions(self.conn, """
-                cp.start_date BETWEEN (%s AT TIME ZONE 'UTC') AND (%s AT TIME ZONE 'UTC')
-                AND (%s::text IS NULL OR c.vin = %s)
-                AND NOT EXISTS (SELECT 1 FROM charge_costs.bills b WHERE b.charging_process_id = cp.id)""",
-                               (bill["started_at"] - START_TOLERANCE, bill["started_at"] + START_TOLERANCE,
-                                bill["vin"], bill["vin"]))
+            if bill["date_only"]:
+                # The receipt only prints a day: every session that started on it.
+                when = "on that day"
+                near = db.sessions(self.conn, """
+                    (cp.start_date AT TIME ZONE 'UTC' AT TIME ZONE %s)::date = %s
+                    AND NOT EXISTS (SELECT 1 FROM charge_costs.bills b WHERE b.charging_process_id = cp.id)""",
+                                   (str(self.cfg.tz), bill["started_at"].astimezone(self.cfg.tz).date()))
+            else:
+                near = db.sessions(self.conn, """
+                    cp.start_date BETWEEN (%s AT TIME ZONE 'UTC') AND (%s AT TIME ZONE 'UTC')
+                    AND (%s::text IS NULL OR c.vin = %s)
+                    AND NOT EXISTS (SELECT 1 FROM charge_costs.bills b WHERE b.charging_process_id = cp.id)""",
+                                   (bill["started_at"] - START_TOLERANCE, bill["started_at"] + START_TOLERANCE,
+                                    bill["vin"], bill["vin"]))
+            if general:
+                # A receipt from the general parser is only for a session whose
+                # cost is not settled: not at a Supercharger, not typed in by
+                # hand, and with its energy on record to compare.
+                near = [s for s in near if not s["tesla"] and s["kwh"] is not None and db.owner(s) != "user"]
             found = [s for s in near if kwh_fits(bill["kwh"], s["kwh"])]
             if near and not found:
-                return undecided("a session started then, but its energy does not fit")
+                return undecided(f"a session started {when}, but its energy does not fit")
         if not found:
-            return undecided("no TeslaMate session at that time")
+            return undecided(f"no TeslaMate session {when}")
         if len(found) > 1:
             return undecided("more than one session fits")
         self.apply(bill, found[0])
 
     def apply(self, bill, session):
-        detail = f"{bill['network']}, {bill['station']}"
+        detail = ", ".join(filter(None, (bill["network"], bill["station"])))
         who = db.owner(session)
         status = "matched"
         if who == "user":

@@ -177,17 +177,52 @@ older than 3 days get the price of the day they happened, if the feed has it
 
 ### Receipt emails
 
-Supported: **Walmart** and **IONNA**. Receipts from other networks are named
-in the container log, so a parser can be added.
+**Walmart** and **IONNA** have their own parser. A receipt from any other
+network is read by a general parser, and its cost is labelled
+"receipt (general)" with the sender's domain in the dashboard and in
+`charge-costs status`.
+
+The general parser never guesses. It uses a receipt only if all of this holds:
+
+- It has a total, the energy in kWh, and a start time or at least a date,
+  each under a label it knows (for example "Start time", "Started" or
+  "Session start"; case, spacing and a trailing colon do not matter, and the
+  value may be on the same line or the next).
+- Dates and times can be read one way only. `03/04/2026` or `7:30` without
+  AM/PM are refused.
+- No field has two different values, and the figures agree: subtotal plus tax
+  gives the total and kWh times price gives the subtotal, within a few cents
+  and allowing for listed fees and discounts. A subtotal, tax, discount or
+  unit price is never taken for the total.
+- It is not a refund, a monthly statement, an account top-up or an email that
+  lists more than one session. A receipt that is only in an attached PDF is
+  skipped.
+- Exactly one session fits it: not at a Supercharger, without a bill or a
+  cost entered by hand, started within 10 minutes of the receipt's start time
+  and with matching energy. If the receipt only has a date, exactly one such
+  session on that day.
+
+Anything else is left alone. The log says which field was missing, and
+unmatched receipts are listed in the dashboard with the reason. After an
+update that changes the parsers, emails that could not be read are tried once
+more.
 
 The add-on reads a mailbox over IMAP. It never marks, moves or deletes mail,
-and it only connects to a server whose certificate is valid.
-An IMAP password opens the whole mailbox, so use a separate one:
+and it only connects to a server whose certificate is valid. Within the days
+it searches, it looks at emails from Walmart and IONNA, emails with "charging"
+in the subject and emails with "kWh" in the text, except those from Tesla.
+Of an email that is not a charging receipt, nothing is logged or stored: not
+its subject, its sender or its text, only a hash so that it is not downloaded
+again.
+
+An IMAP password opens the whole mailbox, so a separate one is still the
+safer choice:
 
 1. Create a new mailbox, for example a second Gmail account.
 2. In your own Gmail: Settings, Forwarding, add that address and confirm it.
    Then create a filter that forwards the receipts, for example
-   `from:(help@walmart.com OR donotreply@ionna.com) subject:charging`.
+   `from:(help@walmart.com OR donotreply@ionna.com) subject:charging`, with
+   the addresses of the other networks you use.
 3. In the new account turn on 2-Step Verification and create an app password.
 4. Set `RECEIPT_IMAP_USER` and `RECEIPT_IMAP_PASSWORD`, then run
    `charge-costs mail-test` in the container's console.

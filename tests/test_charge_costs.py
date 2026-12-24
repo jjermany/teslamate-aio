@@ -1,4 +1,5 @@
 import json
+import logging
 import pathlib
 import ssl
 from datetime import datetime, timedelta, timezone
@@ -221,7 +222,9 @@ def test_bad_and_unknown_mail(world, imap):
     run()
     assert world.cost(sid) == 9.74
     seen = dict(world.sql("SELECT message_key, result FROM charge_costs.mail_seen"))
-    assert seen["<2@x>"].startswith("failed") and seen["<3@x>"] == "unsupported" and "<4@x>" not in seen
+    # mail from other senders may be private: it is kept under a hash of its Message-ID
+    assert seen["<2@x>"].startswith("failed") and seen[receipts.hidden("<3@x>")] == "unsupported"
+    assert "<3@x>" not in seen and "<4@x>" not in seen
     before = sum(1 for c in imap.commands if c[-1] == "(BODY.PEEK[])")
     run()
     assert sum(1 for c in imap.commands if c[-1] == "(BODY.PEEK[])") == before  # not downloaded again
@@ -557,7 +560,7 @@ def test_emails_dealt_with_are_not_downloaded_again(world, imap):
     world.session(NOW - timedelta(hours=7))  # still needs a receipt, so the mailbox is read again
     run()
     assert world.cost(sid) == 9.74
-    assert sum(c[0] == "FETCH" for c in imap.commands) == 3  # two headers, one receipt
+    assert sum(c[0] == "FETCH" for c in imap.commands) == 4  # two headers, two emails
     imap.commands.clear()
     run()
     assert searched_from(imap) and not [c for c in imap.commands if c[0] == "FETCH"]
@@ -639,6 +642,151 @@ def test_mail_server_certificate_is_verified(world, imap):
     assert imap.context.verify_mode == ssl.CERT_REQUIRED and imap.context.check_hostname
     # and the image has the certificate authorities to verify it against
     assert pathlib.Path("/etc/ssl/certs/ca-certificates.crt").stat().st_size > 100000
+
+
+# -- receipts from any network ---------------------------------------------------
+
+def voltco(start, kwh="18.5", total="8.20", when=None, sender="VoltCo <receipts@voltco.example>",
+           subject="Your charging receipt", message_id="<v1@voltco.example>"):
+    """A made-up network's receipt, as plain text. `when`: the line that says when the session was."""
+    m = EmailMessage()
+    m["From"], m["Subject"], m["Message-ID"] = sender, subject, message_id
+    m["Date"] = format_datetime(start + timedelta(minutes=23))
+    m.set_content(f"Thanks for charging with us.\n\n{when or 'Started: ' + start.isoformat()}\n"
+                  f"Energy: {kwh} kWh\nAmount paid: ${total}\n")
+    return m
+
+
+def on_the_day(start):
+    local = start.astimezone(CENTRAL)
+    return f"Session date: {local:%B} {local.day}, {local.year}"
+
+
+def offer(world, message):
+    """Hands the add-on one receipt, as charge-costs import-receipt does, and says what became of it."""
+    e = Engine(Config())
+    e.add_receipt(message)
+    e.commit()
+    run(engine=e)
+    e.close()
+    return world.sql("SELECT status, reason FROM charge_costs.bills ORDER BY id DESC LIMIT 1")[0]
+
+
+def test_receipt_from_any_network(world, imap, capsys):
+    sid = world.session()
+    imap.box = [voltco(NOW - timedelta(hours=2))]
+    run()
+    assert (world.cost(sid), world.source(sid)) == (8.2, "receipt (general)")
+    assert any('BODY "kWh"' in c[2] for c in imap.commands if c[0] == "SEARCH")
+    assert not [c for c in imap.commands if c[0] not in ("login", "SEARCH", "FETCH")]  # nothing is changed
+    # the label and the sender's domain, in status and in the dashboard
+    assert cli.main(["status"]) == 0
+    assert "8.20  receipt (general) voltco.example" in capsys.readouterr().out
+    from conftest import HERE
+    panel = json.loads((HERE.parent / "rootfs/charge-costs/dashboards/charge-cost-sources.json").read_text())["panels"][0]
+    shown = world.sql(panel["targets"][0]["rawSql"].replace("$__timeFilter(cp.start_date)", "true"))
+    assert shown[0][-2:] == ("receipt (general)", "voltco.example")
+
+
+def test_private_mail_leaves_no_trace(world, imap, caplog):
+    caplog.set_level(logging.INFO)
+    sid = world.session()
+    imap.box = [
+        mail("A Friend <friend@family.example>", "Dinner on Friday?", "<p>Our solar made 12 kWh today!</p>", NOW,
+             "<1@family.example>"),
+        mail("Anytown Power <billing@anytownpower.example>", "Your electricity bill is ready", rows([
+            ("Billing period", "Nov 1 - Nov 30, 2026"), ("Date", "Dec 1, 2026"), ("Energy used", "642 kWh"),
+            ("Total", "$91.33"), ("Amount due", "$91.33")]), NOW, "<2@anytownpower.example>"),
+        voltco(NOW - timedelta(hours=2), subject="Your refund for a charging session", message_id="<3@voltco.example>"),
+        mail("VoltCo <receipts@voltco.example>", "Your November charging statement", rows([
+            ("Statement date", "Dec 1, 2026"), ("Number of sessions", "6"), ("Energy", "120 kWh"),
+            ("Total", "$48.10")]), NOW, "<4@voltco.example>"),
+        mail("NewNet <hello@newnet.example>", "Your charging receipt", "<p>See the app for details.</p>", NOW,
+             "<5@newnet.example>"),
+    ]
+    run()
+    assert world.cost(sid) is None and world.sql("SELECT count(*) FROM charge_costs.bills")[0][0] == 0
+    seen = dict(world.sql("SELECT message_key, result FROM charge_costs.mail_seen"))
+    assert all(key.startswith("sha256:") for key in seen)
+    assert sorted(seen.values()) == ["ignored"] * 4 + ["unsupported"]
+    kept = "".join(str(world.sql(f"SELECT * FROM charge_costs.{table}"))
+                   for table in ("mail_seen", "mail_uids", "bills", "costs", "searches"))
+    for word in ("Dinner", "Friend", "family.example", "solar", "Anytown", "anytownpower", "electricity", "refund",
+                 "November", "statement", "voltco", "NewNet", "newnet", "See the app"):
+        assert word.lower() not in (kept + caplog.text).lower(), word
+    # only what looks like a charging receipt is mentioned, and then only the field that is missing
+    assert "an email that looks like a charging receipt was not used: no total, no energy in kWh, " \
+           "no start time or date found" in caplog.text
+
+
+def test_general_receipt_is_only_for_a_session_whose_cost_is_open(world, imap):
+    start = NOW - timedelta(hours=2)
+    supercharger, by_hand = world.session(start, tesla=True), world.session(start, cost=1.23)
+    assert offer(world, voltco(start)) == ("pending", "no TeslaMate session at that time")
+    assert (world.cost(supercharger), world.cost(by_hand)) == (None, 1.23)
+    other = world.session(start + timedelta(minutes=4))
+    run()
+    assert (world.cost(supercharger), world.cost(by_hand), world.cost(other)) == (None, 1.23, 8.2)
+
+
+def test_general_receipt_needs_exactly_one_session_that_fits(world, imap):
+    start = NOW - timedelta(hours=2)
+    a, b = world.session(start), world.session(start + timedelta(minutes=5))
+    assert offer(world, voltco(start)) == ("pending", "more than one session fits")
+    world.sql("UPDATE charging_processes SET charge_energy_added = 40")
+    run()
+    assert world.sql("SELECT reason FROM charge_costs.bills")[0][0] == \
+        "a session started at that time, but its energy does not fit"
+    assert world.cost(a) is world.cost(b) is None
+    world.sql("UPDATE charging_processes SET charge_energy_added = 18 WHERE id = %s", b)
+    run()
+    assert (world.cost(a), world.cost(b)) == (None, 8.2)
+
+
+def test_receipt_with_only_a_date_needs_exactly_one_session_that_day(world, imap):
+    start = NOW - timedelta(hours=2)
+    local = start.astimezone(CENTRAL)
+    a, b = world.session(start), world.session(local.replace(hour=(local.hour + 12) % 24))
+    day_before = world.session(start - timedelta(days=1))
+    assert offer(world, voltco(start, when=on_the_day(start))) == ("pending", "more than one session fits")
+    world.sql("UPDATE charging_processes SET charge_energy_added = 40 WHERE id = %s", a)
+    run()
+    assert [world.cost(s) for s in (a, b, day_before)] == [None, 8.2, None]
+
+
+def test_receipt_with_only_a_date_and_no_session_that_day(world, imap):
+    start = NOW - timedelta(hours=2)
+    sid = world.session(start - timedelta(days=2))
+    assert offer(world, voltco(start, when=on_the_day(start))) == ("pending", "no TeslaMate session on that day")
+    assert world.cost(sid) is None
+
+
+def test_emails_from_tesla_are_not_read(world, imap):
+    sid = world.session()
+    imap.box = [voltco(NOW - timedelta(hours=2), sender="Tesla <no-reply@tesla.com>")]
+    run()
+    assert world.cost(sid) is None and not [c for c in imap.commands if c[-1] == "(BODY.PEEK[])"]
+    assert world.sql("SELECT count(*) FROM charge_costs.mail_seen")[0][0] == 0
+
+
+def test_failed_emails_are_read_once_more_when_the_parsers_change(world, imap, monkeypatch):
+    broken = mail("x@ionna.com", "Your charging session receipt", "<p>new layout</p>", NOW, "<2@x>")
+    other = mail("NewNet <hello@newnet.example>", "Your charging receipt", "<p>See the app.</p>", NOW, "<3@x>")
+    private = mail("A Friend <friend@family.example>", "Dinner?", "<p>12 kWh of solar</p>", NOW, "<4@x>")
+    imap.box = [broken, other, private]
+    world.session()  # it keeps needing a receipt, so the mailbox is read on every run
+    downloads = lambda: [c[1] for c in imap.commands if c[-1] == "(BODY.PEEK[])"]
+    run()
+    assert downloads() == ["0", "1", "2"]
+    run()
+    assert downloads() == ["0", "1", "2"]
+    monkeypatch.setattr(receipts, "PARSER_VERSION", receipts.PARSER_VERSION + 1)
+    run()
+    assert downloads() == ["0", "1", "2", "0", "1"]  # the failed and the unsupported one; not the private one
+    run()
+    assert downloads() == ["0", "1", "2", "0", "1"]  # once
+    assert sorted(v for _, v in world.sql("SELECT message_key, parser FROM charge_costs.mail_seen")) == [
+        receipts.PARSER_VERSION - 1, receipts.PARSER_VERSION, receipts.PARSER_VERSION]
 
 
 def test_run_by_hand_ignores_the_back_off(world, imap):

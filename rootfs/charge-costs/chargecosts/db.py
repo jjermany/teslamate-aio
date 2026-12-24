@@ -8,13 +8,15 @@ import hashlib
 import psycopg2
 import psycopg2.extras
 
+GENERAL = "receipt (general)"  # a receipt read by the general parser
+
 SCHEMA = """
 CREATE SCHEMA IF NOT EXISTS charge_costs;
 -- Where each cost we wrote came from. A TeslaMate cost that differs from
 -- `amount` was typed in by the user and is never touched.
 CREATE TABLE IF NOT EXISTS charge_costs.costs (
     charging_process_id integer PRIMARY KEY,
-    source text NOT NULL,              -- receipt | tesla | estimate | none
+    source text NOT NULL,              -- receipt | receipt (general) | tesla | estimate | none
     amount numeric(14, 2),
     detail text,
     updated_at timestamptz NOT NULL DEFAULT now()
@@ -22,7 +24,7 @@ CREATE TABLE IF NOT EXISTS charge_costs.costs (
 -- Receipts and Tesla billing records.
 CREATE TABLE IF NOT EXISTS charge_costs.bills (
     id serial PRIMARY KEY,
-    source text NOT NULL,              -- receipt | tesla
+    source text NOT NULL,              -- receipt | receipt (general) | tesla
     external_id text NOT NULL,
     network text NOT NULL,
     station text,
@@ -39,11 +41,18 @@ CREATE TABLE IF NOT EXISTS charge_costs.bills (
     created_at timestamptz NOT NULL DEFAULT now(),
     UNIQUE (source, external_id)
 );
+-- A receipt that only prints a day: started_at is then that day's first minute.
+ALTER TABLE charge_costs.bills ADD COLUMN IF NOT EXISTS date_only boolean NOT NULL DEFAULT false;
+-- Emails that were looked at. Only one from a network with its own parser is
+-- kept under its Message-ID; any other under a hash, with no word of it.
 CREATE TABLE IF NOT EXISTS charge_costs.mail_seen (
     message_key text PRIMARY KEY,
-    result text NOT NULL,
+    result text NOT NULL,              -- read | ignored | unsupported | failed: why
     seen_at timestamptz NOT NULL DEFAULT now()
 );
+-- The parser version that read it: failed and unsupported ones get one more
+-- try when the parsers change.
+ALTER TABLE charge_costs.mail_seen ADD COLUMN IF NOT EXISTS parser integer NOT NULL DEFAULT 0;
 -- When bills were last searched for, per session and service (mail | tesla),
 -- so that the back-off survives a restart.
 CREATE TABLE IF NOT EXISTS charge_costs.searches (
@@ -57,8 +66,12 @@ CREATE TABLE IF NOT EXISTS charge_costs.searches (
 CREATE TABLE IF NOT EXISTS charge_costs.mail_uids (
     mailbox text NOT NULL,
     uid bigint NOT NULL,
+    parser integer NOT NULL DEFAULT 0,
+    final boolean NOT NULL DEFAULT true,  -- false: read again when the parsers change
     PRIMARY KEY (mailbox, uid)
 );
+ALTER TABLE charge_costs.mail_uids ADD COLUMN IF NOT EXISTS parser integer NOT NULL DEFAULT 0;
+ALTER TABLE charge_costs.mail_uids ADD COLUMN IF NOT EXISTS final boolean NOT NULL DEFAULT true;
 -- Tesla sign-in, encrypted with ENCRYPTION_KEY (Grafana can read this database).
 CREATE TABLE IF NOT EXISTS charge_costs.secrets (
     name text PRIMARY KEY,

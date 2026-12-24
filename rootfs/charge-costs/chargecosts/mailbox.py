@@ -3,7 +3,6 @@ import email
 import email.policy
 import hashlib
 import imaplib
-import re
 import ssl
 from datetime import timedelta
 
@@ -60,16 +59,18 @@ class Mailbox:
                 return parse_bytes(item[1])
 
     def candidates(self, days, skip=()):
-        """Yields (uid, key, headers, load) for mails that may be receipts.
+        """Yields (uid, key, headers, load) for mails that may be receipts, except Tesla's own.
 
         `days`: (first, last) days of arrival to search; last may be None.
         `skip`: UIDs that need no second look; nothing is downloaded for them.
-        Afterwards `not_receipts` holds the UIDs that turned out to be other mail,
+        Afterwards `not_receipts` holds the UIDs of the emails from Tesla,
         and `complete` is False if the server refused a search or did not
         hand over an email's headers: the search has to be done again.
         """
+        # Networks with their own parser, and anything that may be a receipt
+        # from another one. What it really is shows only in the email itself.
         searches = [f'FROM "{domain}" SUBJECT "charging"' for domain in receipts.PARSERS]
-        searches.append('SUBJECT "charging"')
+        searches += ['SUBJECT "charging"', 'BODY "kWh"']
         uids, self.complete = [], True
         for first, last in days:
             when = f"SINCE {imap_day(first)}"
@@ -89,8 +90,7 @@ class Mailbox:
             if headers is None:
                 self.complete = False
                 continue
-            known = receipts.find_parser(headers["From"], headers["Subject"])
-            if known or re.search(receipts.LOOKS_LIKE_RECEIPT, headers["Subject"] or "", re.I):
-                yield uid, message_key(headers), headers, lambda uid=uid: self._fetch(uid, "BODY.PEEK[]")
+            if receipts.from_tesla(headers["From"]):
+                self.not_receipts.append(uid)  # Supercharger bills come from Tesla's billing history
             else:
-                self.not_receipts.append(uid)
+                yield uid, message_key(headers), headers, lambda uid=uid: self._fetch(uid, "BODY.PEEK[]")

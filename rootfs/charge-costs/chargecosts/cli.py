@@ -75,9 +75,13 @@ def status(cfg):
         for b in pending:
             print(f"  {b['started_at'].astimezone(cfg.tz):%Y-%m-%d %H:%M}  {b['total']:>8}  {b['source']}, "
                   f"{b['station']}: {b['reason']}")
-    odd = db.query(conn, "SELECT * FROM charge_costs.mail_seen WHERE result <> 'read' ORDER BY seen_at DESC LIMIT 10")
+    odd = db.query(conn, "SELECT * FROM charge_costs.mail_seen WHERE result LIKE 'failed%' "
+                         "ORDER BY seen_at DESC LIMIT 10")
     for m in odd:
         print(f"  email {m['message_key']}: {m['result']}")
+    other = db.query(conn, "SELECT count(*) AS n FROM charge_costs.mail_seen WHERE result = 'unsupported'")[0]["n"]
+    if other:
+        print(f"  {other} email(s) that look like charging receipts could not be used; the log says why")
     conn.close()
 
 
@@ -89,8 +93,9 @@ def import_receipt(cfg, path):
     try:
         r = engine.add_receipt(parse_bytes(raw))
         engine.commit()
-        print(f"{r.network}, {r.station}: {r.kwh} kWh, {r.total} {r.currency}, "
-              f"started {r.started_at.astimezone(cfg.tz):%Y-%m-%d %H:%M}")
+        print(f"{', '.join(filter(None, (r.network, r.station)))}: {r.kwh} kWh, {r.total} {r.currency or cfg.currency}, "
+              + (f"on {r.started_at.astimezone(cfg.tz):%Y-%m-%d}" if r.date_only else
+                 f"started {r.started_at.astimezone(cfg.tz):%Y-%m-%d %H:%M}"))
         engine.match_bills()
     finally:
         engine.close()
@@ -105,11 +110,14 @@ def mail_test(cfg):
     with Mailbox(cfg) as box:
         first = datetime.now(timezone.utc).date() - timedelta(days=cfg.lookback_days)
         found = list(box.candidates([(first, None)]))
+    known = [h for _, _, h, _ in found if receipts.find_parser(h["From"], h["Subject"])]
     print(f"Signed in to {cfg.mail_host} as {cfg.mail_user}, folder {cfg.mail_folder}.")
-    print(f"{len(found)} receipt(s) in the last {cfg.lookback_days} days:")
-    for _, _, h, _ in found:
-        ok = receipts.find_parser(h["From"], h["Subject"])
-        print(f"  {h['Date']}  {h['From']}  {h['Subject']}{'' if ok else '  (no parser for this network yet)'}")
+    print(f"{len(known)} receipt(s) from Walmart or IONNA in the last {cfg.lookback_days} days:")
+    for h in known:
+        print(f"  {h['Date']}  {h['From']}  {h['Subject']}")
+    # Other mail is not listed: most of it has nothing to do with charging.
+    print(f"{len(found) - len(known)} other email(s) mention charging or kWh. They are read only while a session "
+          "needs a receipt, and used only if they are the receipt of one charging session.")
 
 
 def _tesla(cfg):
