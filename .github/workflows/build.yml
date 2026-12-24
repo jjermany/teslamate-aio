@@ -5,17 +5,23 @@ on:
     branches: [main]
     paths-ignore: ["README.md", "unraid/**"]
   pull_request:
-  # Weekly rebuild from scratch: new TeslaMate and dashboards (latest tags),
-  # the Grafana release upstream ships, the PostgreSQL version upstream's
+  # Daily check for updates. It only rebuilds (from scratch) when there is
+  # something new: TeslaMate and its dashboards (latest tags), the Grafana
+  # release upstream ships, TeslaMateApi, the PostgreSQL version upstream's
   # install guide uses (the container upgrades existing data on its first
-  # start), Postgres minor releases and Debian security updates.
+  # start) or a Postgres minor release. Otherwise it rebuilds every 30 days
+  # for Debian security updates. See .github/scripts/needs_build.py.
   schedule:
-    - cron: "0 6 * * 1"
+    - cron: "0 6 * * *"
   workflow_dispatch:
     inputs:
       teslamate_tag:
         description: "teslamate/teslamate and teslamate/grafana tag"
         default: "latest"
+      only_if_updated:
+        description: "Only build if there is something new, like the daily check"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -23,33 +29,45 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # The daily check must not cancel a build that is about to publish.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   IMAGE: ghcr.io/${{ github.repository_owner }}/teslamate-aio
   TESLAMATE_TAG: ${{ inputs.teslamate_tag || 'latest' }}
 
 jobs:
-  build:
+  check:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      build: ${{ steps.updates.outputs.build }}
+      upstream: ${{ steps.updates.outputs.upstream }}
+      grafana_version: ${{ steps.grafana.outputs.version }}
+      pg_major: ${{ steps.postgres.outputs.major }}
+      postgres_tag: ${{ steps.postgres.outputs.tag }}
+      pg_previous_tag: ${{ steps.postgres.outputs.previous_tag }}
     steps:
       - uses: actions/checkout@v7
-
-      - uses: docker/setup-buildx-action@v4
+        with:
+          fetch-depth: 0 # to compare with the published commit
 
       # Use the same Grafana release as the published teslamate/grafana image,
-      # so a weekly rebuild follows upstream when it moves to a new Grafana.
+      # so a rebuild follows upstream when it moves to a new Grafana.
       - name: Read upstream Grafana version
+        id: grafana
         run: |
           v=$(docker run --rm --pull always --entrypoint grafana "teslamate/grafana:$TESLAMATE_TAG" --version | awk '{print $NF}')
           [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "could not read Grafana version: '$v'"; exit 1; }
           echo "Grafana version: $v"
-          echo "GRAFANA_VERSION=$v" >> "$GITHUB_ENV"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
 
       # Follow the Postgres major version in upstream's install guide. The
       # image can upgrade data from the previous major version only, so it
       # moves up one major version per build and never down.
       - name: Choose PostgreSQL version
+        id: postgres
         run: |
           default=$(sed -nE 's/^ARG POSTGRES_TAG=([0-9]+).*/\1/p' Dockerfile)
           published=$(skopeo inspect "docker://$IMAGE:latest" 2>/dev/null \
@@ -78,9 +96,35 @@ jobs:
             echo "::warning::postgres:$target-trixie does not exist; staying on $current"
             target=$current
           fi
-          echo "PG_MAJOR=$target" >> "$GITHUB_ENV"
-          echo "POSTGRES_TAG=$target-trixie" >> "$GITHUB_ENV"
-          echo "PG_PREVIOUS_TAG=$((target - 1))-trixie" >> "$GITHUB_ENV"
+          echo "major=$target" >> "$GITHUB_OUTPUT"
+          echo "tag=$target-trixie" >> "$GITHUB_OUTPUT"
+          echo "previous_tag=$((target - 1))-trixie" >> "$GITHUB_OUTPUT"
+
+      - name: Check for updates
+        id: updates
+        env:
+          ONLY_IF_UPDATED: ${{ github.event_name == 'schedule' || inputs.only_if_updated == true }}
+          UPSTREAM_IMAGES: >-
+            teslamate/teslamate:${{ env.TESLAMATE_TAG }}
+            teslamate/grafana:${{ env.TESLAMATE_TAG }}
+            grafana/grafana:${{ steps.grafana.outputs.version }}-ubuntu
+            tobiasehlert/teslamateapi:latest
+            postgres:${{ steps.postgres.outputs.tag }}
+        run: python3 .github/scripts/needs_build.py
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    env:
+      GRAFANA_VERSION: ${{ needs.check.outputs.grafana_version }}
+      PG_MAJOR: ${{ needs.check.outputs.pg_major }}
+      POSTGRES_TAG: ${{ needs.check.outputs.postgres_tag }}
+      PG_PREVIOUS_TAG: ${{ needs.check.outputs.pg_previous_tag }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
 
       - name: Build for testing
         uses: docker/build-push-action@v7
@@ -275,7 +319,10 @@ jobs:
           push: true
           platforms: linux/amd64
           tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          # The upstream label tells the daily check what this was built from.
+          labels: |
+            ${{ steps.meta.outputs.labels }}
+            teslamate-aio.upstream=${{ needs.check.outputs.upstream }}
           build-args: |
             TESLAMATE_TAG=${{ env.TESLAMATE_TAG }}
             GRAFANA_VERSION=${{ env.GRAFANA_VERSION }}

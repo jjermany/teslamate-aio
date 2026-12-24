@@ -9,28 +9,31 @@ runs them under supervisord, so nothing in TeslaMate itself is modified.
 
 GitHub Actions builds the image and publishes it as
 `ghcr.io/jjermany/teslamate-aio` ([workflow](.github/workflows/build.yml)).
-It runs on every push to `main`, every Monday (to pick up new upstream
-releases), and on demand from the Actions tab ("Run workflow", where you can
+It runs on every push to `main`, whenever a daily check finds something new
+upstream, and on demand from the Actions tab ("Run workflow", where you can
 also pick a TeslaMate tag). Each build is smoke-tested before it is pushed:
 the container must start, TeslaMate, Grafana and TeslaMateApi must answer,
 Grafana's TeslaMate datasource must reach the database, and TeslaMate must
 connect to MQTT. The charging cost add-on is tested against TeslaMate's tables.
 
-The Monday build starts from scratch (no build cache) and picks up:
+The daily check compares the upstream images with the ones the published image
+was built from. If nothing changed, it stops there and you see no update.
+Otherwise it builds from scratch (no build cache) and picks up:
 
 - the newest TeslaMate release and its dashboards (`latest` tags);
 - the newest TeslaMateApi release (`latest` tag);
 - the Grafana release that upstream's Grafana image ships;
 - the PostgreSQL version upstream's install guide uses, including new major
   versions (see below), plus minor releases;
-- Debian security updates (`apt-get upgrade`).
+- Debian security updates (`apt-get upgrade`). These alone don't trigger a
+  build, so the image is also rebuilt every 30 days.
 
 Dependabot opens pull requests when the GitHub Actions used by the workflow
 have new versions.
 
 ### PostgreSQL major upgrades
 
-When upstream moves to a new PostgreSQL major version, the next weekly image
+When upstream moves to a new PostgreSQL major version, the next image
 moves with it (one major version per build, never down), and the container
 upgrades your database on its first start:
 
