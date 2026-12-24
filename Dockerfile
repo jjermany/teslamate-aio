@@ -22,7 +22,7 @@ FROM tobiasehlert/teslamateapi:${TESLAMATE_API_TAG} AS teslamateapi
 FROM postgres:${POSTGRES_TAG}
 
 # TeslaMate runtime libraries (same set as upstream's runtime image) plus
-# supervisord and Mosquitto. dash runs TeslaMate's own entrypoint script.
+# supervisord, Mosquitto and the Python modules of the charging cost add-on. dash runs TeslaMate's own entrypoint script.
 # The previous Postgres major version's server is installed too, so that the
 # entrypoint can pg_upgrade a database folder created by the previous image.
 RUN PG_PREVIOUS=$((PG_MAJOR - 1)) \
@@ -30,6 +30,7 @@ RUN PG_PREVIOUS=$((PG_MAJOR - 1)) \
     && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends \
         ca-certificates dash libodbc2 libsctp1 libssl3t64 libstdc++6 mosquitto supervisor tzdata \
+        python3-psycopg2 python3-cryptography \
         "postgresql-$PG_PREVIOUS" \
     && test -x "/usr/lib/postgresql/$PG_PREVIOUS/bin/pg_ctl" \
     && apt-get clean \
@@ -68,6 +69,13 @@ RUN LOGO_PATH=$(find /usr/share/grafana/public/build/static/img/ -type f -name '
 # --- TeslaMateApi (REST API for Home Assistant and others)
 COPY --from=teslamateapi /opt/app/app /opt/teslamateapi/teslamateapi
 RUN chmod 555 /opt/teslamateapi/teslamateapi
+
+# --- Charging cost add-on (off unless CHARGE_COSTS_ENABLED=true)
+COPY rootfs/charge-costs/chargecosts /opt/charge-costs/chargecosts
+COPY rootfs/charge-costs/charge-costs /usr/local/bin/charge-costs
+COPY rootfs/charge-costs/dashboards/ /dashboards/
+RUN chmod 755 /usr/local/bin/charge-costs \
+    && chmod -R a+rX /opt/charge-costs /dashboards
 
 COPY rootfs/supervisord.conf /etc/supervisord.conf
 COPY rootfs/entrypoint.sh /usr/local/bin/aio-entrypoint.sh

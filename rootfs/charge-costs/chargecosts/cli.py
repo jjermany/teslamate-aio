@@ -1,0 +1,205 @@
+"""charge-costs command."""
+import argparse
+import logging
+import sys
+import time
+
+from . import db, web
+from .config import Config
+
+log = logging.getLogger("charge-costs")
+
+
+def serve(cfg):
+    if not cfg.enabled:
+        log.info("off (set CHARGE_COSTS_ENABLED=true to fill in charging costs)")
+        return 0
+    log.info("on; receipts: %s, Tesla billing: %s, hourly prices: %s",
+             cfg.mail_user if cfg.mail_enabled else "off", "on" if cfg.tesla_enabled else "off",
+             "on" if cfg.dcfc_key else "off (free daily feed)")
+    from .engine import Engine
+    engine, problem = None, None
+    while True:
+        try:
+            if engine is None:
+                conn = db.connect(cfg)
+                ready = db.query(conn, "SELECT to_regclass('public.charging_processes') AS t")[0]["t"]
+                if ready:
+                    db.prepare(conn)
+                conn.close()
+                if not ready:
+                    raise RuntimeError("waiting for TeslaMate to create its tables")
+                engine = Engine(cfg)
+            engine.run()
+            problem = None
+        except Exception as e:
+            if str(e) != problem:
+                problem = str(e)
+                log.warning("%s; trying again", problem.strip())
+            if engine:
+                engine.close()
+                engine = None
+            time.sleep(15)
+            continue
+        time.sleep(cfg.interval)
+
+
+def run_once(cfg, dry_run):
+    from .engine import Engine
+    engine = Engine(cfg, dry_run)
+    try:
+        engine.run()
+    finally:
+        engine.close()
+
+
+def status(cfg):
+    conn = db.connect(cfg)
+    print("Recent sessions")
+    for s in db.query(conn, """
+            SELECT cp.id, to_char(cp.start_date AT TIME ZONE 'UTC' AT TIME ZONE %s, 'YYYY-MM-DD HH24:MI') AS at,
+                   cp.cost, l.source, l.amount, l.detail
+            FROM charging_processes cp LEFT JOIN charge_costs.costs l ON l.charging_process_id = cp.id
+            WHERE cp.end_date IS NOT NULL ORDER BY cp.start_date DESC LIMIT 15""", (str(cfg.tz),)):
+        ours = s["source"] and s["amount"] == s["cost"]
+        source = s["source"] if ours else ("-" if s["cost"] is None else "entered by hand or geofence")
+        cost = "" if s["cost"] is None else f"{s['cost']:.2f}"
+        print(f"  {s['id']:>6}  {s['at']}  {cost:>8}  {source:<12} {(s['detail'] or '') if ours or s['cost'] is None else ''}")
+    pending = db.query(conn, "SELECT * FROM charge_costs.bills WHERE status = 'pending' ORDER BY started_at DESC LIMIT 20")
+    if pending:
+        print("Bills without a session")
+        for b in pending:
+            print(f"  {b['started_at'].astimezone(cfg.tz):%Y-%m-%d %H:%M}  {b['total']:>8}  {b['source']}, "
+                  f"{b['station']}: {b['reason']}")
+    odd = db.query(conn, "SELECT * FROM charge_costs.mail_seen WHERE result <> 'read' ORDER BY seen_at DESC LIMIT 10")
+    for m in odd:
+        print(f"  email {m['message_key']}: {m['result']}")
+    conn.close()
+
+
+def import_receipt(cfg, path):
+    from .engine import Engine
+    from .mailbox import parse_bytes
+    raw = sys.stdin.buffer.read() if path == "-" else open(path, "rb").read()
+    engine = Engine(cfg)
+    try:
+        r = engine.add_receipt(parse_bytes(raw))
+        engine.commit()
+        print(f"{r.network}, {r.station}: {r.kwh} kWh, {r.total} {r.currency}, "
+              f"started {r.started_at.astimezone(cfg.tz):%Y-%m-%d %H:%M}")
+        engine.match_bills()
+    finally:
+        engine.close()
+
+
+def mail_test(cfg):
+    from . import receipts
+    from .mailbox import Mailbox
+    if not cfg.mail_enabled:
+        raise RuntimeError("set RECEIPT_IMAP_USER and RECEIPT_IMAP_PASSWORD first")
+    with Mailbox(cfg) as box:
+        found = list(box.candidates(cfg.lookback_days))
+    print(f"Signed in to {cfg.mail_host} as {cfg.mail_user}, folder {cfg.mail_folder}.")
+    print(f"{len(found)} receipt(s) in the last {cfg.lookback_days} days:")
+    for _, h, _ in found:
+        ok = receipts.find_parser(h["From"], h["Subject"])
+        print(f"  {h['Date']}  {h['From']}  {h['Subject']}{'' if ok else '  (no parser for this network yet)'}")
+
+
+def _tesla(cfg):
+    from .tesla import Tesla
+    if not (cfg.tesla_client_id and cfg.tesla_client_secret and cfg.tesla_redirect_uri):
+        raise RuntimeError("set TESLA_CLIENT_ID, TESLA_CLIENT_SECRET and TESLA_REDIRECT_URI first")
+    return Tesla(cfg, db.Secrets(cfg))
+
+
+def tesla_key(cfg, domain):
+    """Creates the key pair Tesla asks every app for, and shows how to host it."""
+    from cryptography.hazmat.primitives import serialization as s
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from .tesla import KEY_PATH
+    store = db.Secrets(cfg)
+    pem = store.get("tesla_private_key")
+    if pem:
+        key = s.load_pem_private_key(pem.encode(), None)
+    else:
+        key = ec.generate_private_key(ec.SECP256R1())
+        store.set("tesla_private_key", key.private_bytes(
+            s.Encoding.PEM, s.PrivateFormat.PKCS8, s.NoEncryption()).decode())
+    public = key.public_key().public_bytes(s.Encoding.PEM, s.PublicFormat.SubjectPublicKeyInfo).decode().strip()
+    print(f"""Add this to your Caddyfile and reload Caddy. It serves one public file and nothing else.
+
+{domain} {{
+handle {KEY_PATH} {{
+header Content-Type application/x-pem-file
+respond <<PEM
+{public}
+PEM 200
+}}
+handle {{
+respond 404
+}}
+}}
+
+Then run: charge-costs tesla-register {domain}""")
+
+
+def tesla_register(cfg, domain):
+    from .tesla import KEY_PATH
+    tesla = _tesla(cfg)
+    if "BEGIN PUBLIC KEY" not in web.request(f"https://{domain}{KEY_PATH}", raw=True):
+        raise RuntimeError(f"https://{domain}{KEY_PATH} does not show the public key yet")
+    tesla.register(domain)
+    print("Registered. Next: charge-costs tesla-login")
+
+
+def tesla_login(cfg):
+    tesla = _tesla(cfg)
+    state, url = tesla.login_url()
+    print(f"""1. Open this address and sign in to Tesla:
+
+{url}
+
+2. Your browser then goes to {cfg.tesla_redirect_uri}, which shows an error. That is expected.
+3. Copy the whole address from the address bar and paste it here.
+""")
+    tesla.finish_login(input("Address: "), state)
+    print("Signed in. Test it with: charge-costs run --dry-run")
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="charge-costs", description="Fills in TeslaMate charging costs.")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("serve", help="keep running (used by the container)")
+    r = sub.add_parser("run", help="run once now")
+    r.add_argument("--dry-run", action="store_true", help="show what would change, save nothing")
+    sub.add_parser("status", help="where each cost came from")
+    sub.add_parser("mail-test", help="check the mailbox sign-in and list receipts")
+    i = sub.add_parser("import-receipt", help="read one saved email (.eml)")
+    i.add_argument("file", help="path, or - for standard input")
+    for name, text in (("tesla-key", "create the key Tesla asks for"), ("tesla-register", "register your domain")):
+        sub.add_parser(name, help=text).add_argument("domain")
+    sub.add_parser("tesla-login", help="sign in to Tesla")
+    args = p.parse_args(argv)
+
+    logging.basicConfig(level=logging.INFO, format="[charge-costs] %(message)s", stream=sys.stdout)
+    cfg = Config()
+    if args.cmd == "serve":
+        return serve(cfg)
+    try:
+        conn = db.connect(cfg)
+        if not db.query(conn, "SELECT to_regclass('public.charging_processes') AS t")[0]["t"]:
+            raise RuntimeError("TeslaMate has not created its tables yet")
+        db.prepare(conn)
+        conn.close()
+        domain = getattr(args, "domain", "").removeprefix("https://").strip("/")
+        {"run": lambda: run_once(cfg, args.dry_run), "status": lambda: status(cfg),
+         "mail-test": lambda: mail_test(cfg), "import-receipt": lambda: import_receipt(cfg, args.file),
+         "tesla-key": lambda: tesla_key(cfg, domain), "tesla-register": lambda: tesla_register(cfg, domain),
+         "tesla-login": lambda: tesla_login(cfg)}[args.cmd]()
+    except (KeyboardInterrupt, EOFError):
+        return 130
+    except Exception as e:
+        print(f"ERROR: {str(e).strip()}", file=sys.stderr)
+        return 1
+    return 0

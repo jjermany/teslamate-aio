@@ -14,7 +14,7 @@ releases), and on demand from the Actions tab ("Run workflow", where you can
 also pick a TeslaMate tag). Each build is smoke-tested before it is pushed:
 the container must start, TeslaMate, Grafana and TeslaMateApi must answer,
 Grafana's TeslaMate datasource must reach the database, and TeslaMate must
-connect to MQTT.
+connect to MQTT. The charging cost add-on is tested against TeslaMate's tables.
 
 The Monday build starts from scratch (no build cache) and picks up:
 
@@ -112,6 +112,100 @@ it automatically. Leave both empty to keep MQTT private.
 
 MQTT on port 1883 is not encrypted: use it on your home network only, not
 through a public tunnel. TeslaMate publishes under `teslamate/cars/<id>/...`.
+
+## Charging costs
+
+TeslaMate cannot know what a public fast charger billed you. This add-on fills
+in the cost for you. It is off until you set `CHARGE_COSTS_ENABLED=true`.
+
+For every finished fast charging session it uses the best cost it has:
+
+1. **A cost you entered yourself.** Never changed.
+2. **The real bill:** the network's receipt email, or Tesla's billing history
+   for Superchargers. Idle and congestion fees and tax are included.
+3. **An estimate** from the price posted for that charger at that hour, so
+   there is a number until the bill arrives.
+
+A price TeslaMate calculated from a geofence counts as an estimate. If a cost
+is wrong, type the right one in TeslaMate; to let the add-on fill it in again,
+clear the field. A bill is only used if one session fits it: started within 10
+minutes, with a matching amount of energy. Anything doubtful is left alone and
+listed in the "Charge Cost Sources" dashboard in Grafana.
+
+Each time the container starts, and every few minutes after that, it looks for
+all fast charging sessions without a cost and fills in what it can. Receipts
+and Tesla bills are read back to the oldest one missing (up to 2 years).
+
+Back up the database before you turn this on. To see what it would do first,
+open the container's console and run `charge-costs run --dry-run`.
+
+### Estimates
+
+By default prices come from [ev-price-feed](https://github.com/mjyousse/ev-price-feed),
+a free list of US fast chargers that is updated daily. It has one price for
+most stations, often without the hours of cheaper periods, and only the
+non-Tesla rate for Superchargers, so Superchargers are not estimated from it.
+
+With `DCFC_API_KEY` (a [DCFC Tracker](https://dcfctracker.com/developers) Pro
+key) estimates use the station's hour-by-hour schedule where the network
+publishes one, and the Tesla rate at Superchargers.
+
+Sales tax is added to estimates, except at Superchargers. The rate comes from
+your newest receipt, or from `CHARGE_COSTS_TAX_PERCENT`. Sessions
+older than 3 days get the price of the day they happened, if the feed has it
+(it keeps about 120 days). Older Supercharger sessions wait for Tesla's bill.
+
+### Receipt emails
+
+Supported: **Walmart** and **IONNA**. Receipts from other networks are named
+in the container log, so a parser can be added.
+
+The add-on reads a mailbox over IMAP. It never marks, moves or deletes mail.
+An IMAP password opens the whole mailbox, so use a separate one:
+
+1. Create a new mailbox, for example a second Gmail account.
+2. In your own Gmail: Settings, Forwarding, add that address and confirm it.
+   Then create a filter that forwards the receipts, for example
+   `from:(help@walmart.com OR donotreply@ionna.com) subject:charging`.
+3. In the new account turn on 2-Step Verification and create an app password.
+4. Set `RECEIPT_IMAP_USER` and `RECEIPT_IMAP_PASSWORD`, then run
+   `charge-costs mail-test` in the container's console.
+
+Gmail does not forward old mail. For an old receipt use "Download message" in
+Gmail and `charge-costs import-receipt <file>`.
+
+### Supercharger bills
+
+These come from Tesla's Fleet API, which needs your own (free to create) app:
+
+1. On [developer.tesla.com](https://developer.tesla.com) create an app with the
+   grant type "Authorization Code and Machine-to-Machine", allowed origin
+   `https://<your-domain>`, redirect URI `https://<your-domain>/callback` (the
+   page does not have to exist) and the scopes Vehicle Information and Vehicle Charging Management. Set a low
+   billing limit.
+2. Set `TESLA_CLIENT_ID`, `TESLA_CLIENT_SECRET` and `TESLA_REDIRECT_URI`
+   (exactly as in the app) in the template.
+3. In the container's console run `charge-costs tesla-key <your-domain>`. It
+   creates the key Tesla asks every app for and prints a Caddy site that
+   publishes the public half (any web server works).
+4. Run `charge-costs tesla-register <your-domain>`, then
+   `charge-costs tesla-login`.
+
+The sign-in is stored in the database, encrypted with `ENCRYPTION_KEY`. Tesla
+is asked once a day, and hourly while a recent Supercharger session has no bill.
+
+### Commands
+
+Run these in the container's console: `charge-costs status` (where each cost
+came from), `run`, `run --dry-run`, `mail-test`, `import-receipt`.
+
+Less common variables: `CHARGE_COSTS_INTERVAL` (seconds between checks,
+default 180), `CHARGE_COSTS_LOOKBACK_DAYS` (90, how far back bills are
+read even when nothing is missing),
+`CHARGE_COSTS_ESTIMATE_DAYS` (3), `CHARGE_COSTS_CURRENCY` (USD).
+
+To run the tests: `python3 -m pytest tests` (needs PostgreSQL, psycopg2 and
+cryptography).
 
 ## Home Assistant
 

@@ -156,6 +156,45 @@ jobs:
           echo "received: $got"; [ "$got" = ok ]
           docker rm -f mq
 
+      # The add-on's own tests, on the image's PostgreSQL and Python.
+      - name: Charging cost tests
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src --entrypoint bash teslamate-aio:ci -c '
+            apt-get update -qq && apt-get install -qq -y --no-install-recommends python3-pytest >/dev/null
+            python3 -m pytest -q -p no:cacheprovider tests'
+
+      # Against TeslaMate's real tables: a receipt must end up as the cost.
+      - name: Charging cost test (TeslaMate database)
+        run: |
+          docker run -d --name cc -e ENCRYPTION_KEY=ci-test-key-0123456789 -e TZ=America/Chicago \
+            -e CHARGE_COSTS_ENABLED=true teslamate-aio:ci
+          q() { docker exec cc psql -h /var/run/postgresql -U postgres -d teslamate -v ON_ERROR_STOP=1 -qtA -c "$1"; }
+          for i in $(seq 1 60); do
+            # TeslaMate only answers once its migrations are done.
+            docker exec cc bash -c 'exec 3<>/dev/tcp/127.0.0.1/4000' 2>/dev/null \
+              && [ "$(q "SELECT to_regclass('charge_costs.bills') IS NOT NULL" 2>/dev/null || true)" = t ] \
+              && ready=1 && break
+            sleep 5
+          done
+          if [ -z "${ready:-}" ]; then docker logs cc; exit 1; fi
+          q "
+            WITH s AS (INSERT INTO car_settings DEFAULT VALUES RETURNING id),
+            c AS (INSERT INTO cars (eid, vid, vin, model, efficiency, settings_id, inserted_at, updated_at)
+                  SELECT 1, 1, '5YJ3E1EA0LF000001', '3', 0.15, id, now(), now() FROM s RETURNING id),
+            p AS (INSERT INTO positions (car_id, date, latitude, longitude)
+                  SELECT id, '2026-12-01 01:30', 33.0, -96.5 FROM c RETURNING id, car_id),
+            cp AS (INSERT INTO charging_processes (car_id, position_id, start_date, end_date, charge_energy_added, duration_min)
+                  SELECT car_id, id, '2026-12-01 01:30:20', '2026-12-01 01:52', 18.4, 22 FROM p RETURNING id)
+            INSERT INTO charges (charging_process_id, date, charge_energy_added, charger_power, ideal_battery_range_km,
+                                 fast_charger_present, fast_charger_type)
+            SELECT id, '2026-12-01 01:31', 1, 50, 200, true, 'Combo' FROM cp"
+          docker exec -i cc charge-costs import-receipt - < tests/walmart-example.eml
+          docker exec cc charge-costs run
+          docker exec cc charge-costs status
+          got=$(q "SELECT cost FROM charging_processes"); echo "cost: $got"; [ "$got" = 9.74 ]
+          docker logs cc 2>&1 | grep '^\[charge-costs\]'
+          docker rm -f cc
+
       # Same image built on the previous Postgres major version, to test the
       # automatic upgrade of an existing database.
       - name: Build previous-PostgreSQL image for the upgrade test
