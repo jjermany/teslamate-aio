@@ -78,6 +78,15 @@ guide).
 4. Change the host ports if 4000, 3000, 8080 or 1883 are already used by another container.
 5. Apply.
 
+The container uses the server's time zone (Settings, Date and Time); the
+template has no `TZ` field.
+
+Unraid stops a container with its own time limit, 10 seconds by default,
+whatever the template says. Set Settings, Docker, "Docker stop timeout" to 60
+(shown in advanced view, with the Docker service stopped), so that PostgreSQL
+has time to shut down cleanly. If it is cut short no data is lost: the
+database repairs itself on the next start, which then takes a little longer.
+
 ## First use
 
 1. Open `http://<server-ip>:4000` and sign in with a Tesla access and refresh token.
