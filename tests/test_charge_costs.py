@@ -895,6 +895,26 @@ def test_tesla_back_off_is_remembered_across_restarts(signed_in):
     assert asked() == 3  # unless it is started by hand
 
 
+def test_tesla_is_asked_again_soon_after_a_charge(signed_in):
+    """Tesla's bill can be minutes late: in the hour after a charge it is asked for every 10 minutes."""
+    w, start = signed_in, NOW - timedelta(minutes=25)  # ended 3 minutes ago
+    w.web.routes[HISTORY] = {"data": []}
+    sid = w.session(start, kwh=18.5, tesla=True)
+    asked = lambda: sum(c["path"] == HISTORY for c in w.web.calls)
+    e = Engine(Config())
+    for _ in range(3):
+        run(engine=e)
+    assert asked() == 1  # not on every pass
+    e.last_tesla -= 660
+    run(engine=e)
+    assert asked() == 1  # the database remembers the last search too
+    w.sql("UPDATE charge_costs.searches SET searched_at = searched_at - interval '11 minutes'")
+    w.web.routes[HISTORY] = {"data": [bill(start)]}
+    run(engine=e)
+    assert (w.cost(sid), asked()) == (6.5, 2)  # not an hour later
+    e.close()
+
+
 def test_late_fees_are_checked_daily_for_a_week(signed_in):
     w, start = signed_in, NOW - timedelta(hours=2)
     w.web.routes[HISTORY] = {"data": [bill(start)]}

@@ -24,6 +24,7 @@ BACK_OFF_ENDS = 14 * DAY  # after a session; later it is searched for only once
 LATE_FEES = 7  # days after a session in which Tesla can still add fees
 MAIL_BEFORE, MAIL_AFTER = 1 * DAY, 3 * DAY  # a receipt arrives in this time around its session
 TESLA_MARGIN = DAY
+TESLA_SOON = timedelta(minutes=10)  # between requests in the hour after a Supercharger session
 OPEN_WAIT = "3 days"  # a bill waits this long for a session that TeslaMate has not closed
 
 
@@ -105,7 +106,7 @@ class Engine:
 
     # -- which bills are still needed -------------------------------------
 
-    def wanted(self, service, pace):
+    def wanted(self, service, pace, soon=None):
         """Fast charges that need a bill from `service` (mail or tesla) and are due for a search.
 
         A session needs a bill when none is matched to it and its cost was
@@ -118,6 +119,8 @@ class Engine:
         was never searched for (older sessions, once, when the add-on is
         first turned on). charge_costs.searches remembers the last search,
         so a restart changes nothing. A run started by hand tries them all.
+        `soon`: a shorter pace for the first hour, when the bill is most
+        likely to appear.
         """
         sessions = db.sessions(self.conn, """
             ch.dc AND ch.tesla = %s
@@ -134,7 +137,7 @@ class Engine:
             if self.by_hand or last is None:
                 return True
             if age <= DAY:
-                return now - last >= pace
+                return now - last >= (soon if soon is not None and age <= HOUR else pace)
             return age <= BACK_OFF_ENDS and now - last >= DAY
         return [s for s in sessions if db.owner(s) != "user" and due(s)]
 
@@ -281,11 +284,16 @@ class Engine:
     def collect_tesla(self):
         if not self.cfg.tesla_enabled:
             return
+        sessions = self.wanted("tesla", HOUR, TESLA_SOON)
         # Each request is metered by Tesla: never more than once an hour,
-        # also when the last one failed.
-        if self.last_tesla is not None and time.monotonic() - self.last_tesla < 3600:
+        # also when the last one failed. Only in the hour after a charge is
+        # it asked more often, because the bill can be a few minutes late and
+        # the session would otherwise show no cost for another hour.
+        now = datetime.now(timezone.utc)
+        fresh = any(now - s["ended_at"] <= HOUR for s in sessions)
+        pause = TESLA_SOON.total_seconds() if fresh else 3600
+        if self.last_tesla is not None and time.monotonic() - self.last_tesla < pause:
             return
-        sessions = self.wanted("tesla", HOUR)
         # Tesla adds idle and congestion fees later: sessions that have their
         # bill are checked once a day (and after a restart) for a week.
         late_fees = self.last_late_fees is None or time.monotonic() - self.last_late_fees >= 86400
