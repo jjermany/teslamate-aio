@@ -186,7 +186,8 @@ a bill, the mailbox is not opened and Tesla is not asked.
   checked again once a day (and after a restart) for 7 days, because Tesla
   adds idle and congestion fees later.
 - **How often:** for the first 24 hours after a session at the normal pace
-  (the mailbox every few minutes, Tesla hourly), then once a day until 14 days
+  (the mailbox every few minutes; Tesla every 10 minutes in the first hour,
+  because its bill can be a few minutes late, then hourly), then once a day until 14 days
   after it, then not at all. Sessions that were already older when you turned
   the add-on on are searched for once, up to 2 years back. This is remembered
   in the database, so a restart does not start over. A search that failed or
@@ -288,7 +289,8 @@ The sign-in comes back to `https://<domain>/callback`. Set
 `TESLA_REDIRECT_URI` only if your app uses another redirect URI.
 
 The sign-in is stored in the database, encrypted with `ENCRYPTION_KEY`. Tesla
-is asked at most once an hour, and only as described under "Charging costs".
+is asked at most once an hour (every 10 minutes in the hour after a
+Supercharger session), and only as described under "Charging costs".
 
 ### Commands
 
